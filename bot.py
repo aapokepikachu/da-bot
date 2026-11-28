@@ -529,6 +529,9 @@ class MiloClient(discord.Client):
         daily_games_task = asyncio.create_task(_daily_games_loop())      # the ONE daily-games scheduler
         _background_tasks.add(daily_games_task)
         daily_games_task.add_done_callback(_background_tasks.discard)
+        drops_task = asyncio.create_task(_drops_resume())              # carries on Present Drops that were running before a restart
+        _background_tasks.add(drops_task)
+        drops_task.add_done_callback(_background_tasks.discard)
         react_task = asyncio.create_task(_react_refresher())
         _background_tasks.add(react_task)
         react_task.add_done_callback(_background_tasks.discard)
@@ -9170,7 +9173,9 @@ EXTRA_KEY_SEASON_HIST = "milo:season:history"
 EXTRA_KEY_COLOR = "milo:profile:color"        # HASH user id -> colour key from PROFILE_COLORS; absent = default blurple
 EXTRA_KEY_PACKS = "milo:slots:packs"          # STRING JSON {"day": "YYYY-MM-DD", "bought": {user id: bonus spins bought today}}
 EXTRA_KEY_FAV = "milo:profile:fav"            # HASH user id -> game kind (slots / bj / duck / roulette); absent = auto (most played)
-EXTRA_KEY_OPTS = "milo:profile:opts"          # HASH user id -> JSON {"bio": text, "hide": [section keys], "av": "small|large|none"}; absent = defaults
+EXTRA_KEY_DROPS = "milo:drops"                 # HASH drop id -> JSON of a running Present Drop (deleted when it ends)
+EXTRA_KEY_DROP_CLAIMED = "milo:drop:claimed:"  # SET <drop id>: user ids that already grabbed it (deleted when it ends)
+EXTRA_KEY_OPTS = "milo:profile:opts"          # HASH user id -> JSON {"bio","hide","av","hex","feat","div","emo","seasons"} (see _clean_profile_opts); absent = defaults
 
 # Permanent default codes. They live in code (so they can never be lost or expire) and
 # their rewards point at the catalog / a Yarns amount -- no duplicate definitions.
@@ -9240,6 +9245,9 @@ class ExtraData:
         self.color: dict[int, str] = {}                  # /customize: sidebar colour of the /inspect card
         self.opts: dict[int, dict] = {}                  # /customize: about-me text, hidden sections, avatar size of the /inspect card
         self.packs: dict = {"day": "", "bought": {}}     # bonus spins bought today (see _packs_bought)
+        self.drops: dict[str, dict] = {}                 # running Present Drops: id -> {"g","ch","msg","amt","end","theme","text","by"}
+        self.drop_claimed: dict[str, set[int]] = {}      # drop id -> user ids that grabbed it
+        self._drop_lock = asyncio.Lock()
         self._dirty: dict[str, str] = {}                 # key -> value that still has to be SET in Upstash
         self._lock = asyncio.Lock()                      # serialises redeems and manager edits
         self._daily_lock = asyncio.Lock()
@@ -9363,7 +9371,77 @@ class ExtraData:
                 await store.pipeline(retire)
             except StoreError:
                 logger.warning("Couldn't delete retired entries from the database (they stay ignored).")
+        await self._load_drops(store)
         self.ready = True
+
+    async def _load_drops(self, store) -> None:
+        """Running Present Drops survive a restart: the timer is started again from the saved end time."""
+        res = await store._cmd("HGETALL", EXTRA_KEY_DROPS)
+        drops: dict[str, dict] = {}
+        for drop_id, raw in _flat_pairs(res):
+            try:
+                d = json.loads(raw)
+                drops[str(drop_id)] = {"g": int(d["g"]), "ch": int(d["ch"]), "msg": int(d["msg"]), "amt": int(d["amt"]), "end": int(d["end"]),
+                                       "theme": str(d.get("theme") or "gift"), "text": str(d.get("text") or "")[:300], "by": int(d.get("by") or 0)}
+            except (KeyError, TypeError, ValueError):
+                logger.warning("Ignoring an unreadable Present Drop %r in the database", drop_id)
+        claimed: dict[str, set[int]] = {}
+        if drops:
+            got = await store.pipeline([["SMEMBERS", EXTRA_KEY_DROP_CLAIMED + d] for d in drops])
+            for drop_id, item in zip(drops, got):
+                claimed[drop_id] = {int(x) for x in (item.get("result") or []) if str(x).isdigit()} if isinstance(item, dict) else set()
+        for drop_id, uids in self.drop_claimed.items():             # keep claims made in memory that are not visible there yet
+            claimed.setdefault(drop_id, set()).update(uids)
+        self.drops.update(drops)
+        self.drop_claimed = claimed
+
+    # ---- Present Drops (see "🎁 PRESENT DROP" below) ---------------------------------------------
+    async def drop_create(self, drop_id: str, drop: dict) -> str | None:
+        async with self._drop_lock:
+            if self.store is not None:
+                try:
+                    await self.store._cmd("HSET", EXTRA_KEY_DROPS, drop_id, json.dumps(drop, separators=(",", ":")))
+                except StoreError as exc:
+                    return f"I couldn't save that drop to the database ({exc}). It was not started."
+            self.drops[drop_id] = drop
+            self.drop_claimed[drop_id] = set()
+        return None
+
+    async def drop_claim(self, drop_id: str, uid: int) -> tuple[str, dict]:
+        """(status, drop): ok | over | used | error. One claim per person, enforced by the database (SADD only succeeds once)."""
+        async with self._drop_lock:
+            drop = self.drops.get(drop_id)
+            if drop is None or time.time() >= drop["end"]:
+                return "over", {}
+            claimed = self.drop_claimed.setdefault(drop_id, set())
+            if uid in claimed:
+                return "used", drop
+            if self.store is not None:
+                try:
+                    added = await self.store._cmd("SADD", EXTRA_KEY_DROP_CLAIMED + drop_id, str(uid))
+                except StoreError as exc:
+                    logger.warning("Present Drop %s claim by %s failed to record: %s", drop_id, uid, exc)
+                    return "error", {}
+                if int(added) == 0:
+                    claimed.add(uid)
+                    return "used", drop
+            claimed.add(uid)
+            POINTS.add_balance(uid, drop["amt"])
+            return "ok", drop
+
+    async def drop_finish(self, drop_id: str) -> dict | None:
+        """Close a drop for good and wipe it from the database. Returns the drop plus how many people grabbed it."""
+        async with self._drop_lock:
+            drop = self.drops.pop(drop_id, None)
+            if drop is None:
+                return None
+            count = len(self.drop_claimed.pop(drop_id, set()))
+            if self.store is not None:
+                try:
+                    await self.store.pipeline([["HDEL", EXTRA_KEY_DROPS, drop_id], ["DEL", EXTRA_KEY_DROP_CLAIMED + drop_id]])
+                except StoreError:
+                    logger.warning("Couldn't delete Present Drop %s from the database (it is closed anyway).", drop_id)
+            return dict(drop, id=drop_id, count=count)
 
     async def run(self) -> None:
         """Load once (retrying until Upstash answers). Started once, from setup_hook."""
@@ -10189,6 +10267,131 @@ async def shop_slash(interaction: discord.Interaction):
 
 
 # ---------------------------------------------------------------------------
+# 🎁 PRESENT DROP: a manager-started, time-limited event. Everyone can grab the same gift once, as many people as
+# want, until the time is up; then the button is disabled automatically. One mechanism for every occasion: the
+# theme only changes the emoji, title and colour (Christmas, New Year, birthday ...).
+# ---------------------------------------------------------------------------
+PRESENT_MAX_AMOUNT = _env_int("PRESENT_MAX_AMOUNT", 100_000)       # most points one person can get from one drop (a typo guard)
+PRESENT_MAX_MINUTES = _env_int("PRESENT_MAX_MINUTES", 120)         # longest a drop can run
+PRESENT_MAX_ACTIVE = 3                                              # drops running at the same time
+PD_PREFIX = "pd:"
+PRESENT_THEMES: dict[str, tuple[str, str, str, int]] = {            # key -> (emoji, title, button text, side colour)
+    "gift": ("🎁", "Present Drop", "Claim my present", 0xF1C40F),
+    "christmas": ("🎄", "Christmas Present Drop", "Open my Christmas present", 0x2ECC71),
+    "newyear": ("🎆", "New Year Present Drop", "Grab my New Year gift", 0x9B59B6),
+    "birthday": ("🎂", "Birthday Present Drop", "Claim my birthday gift", 0xE91E63),
+    "halloween": ("🎃", "Halloween Treat Drop", "Grab my treat", 0xE67E22),
+    "valentine": ("💝", "Valentine's Drop", "Claim my gift", 0xFF5C8A),
+    "easter": ("🐣", "Easter Egg Drop", "Grab my egg", 0x1ABC9C),
+    "party": ("🎉", "Party Drop", "Join the party", 0x3498DB),
+}
+_drop_tasks: dict[str, asyncio.Task] = {}
+
+
+def _drop_embed(drop: dict, closed: bool = False, count: int = 0) -> discord.Embed:
+    emoji, title, _, color = PRESENT_THEMES.get(drop["theme"], PRESENT_THEMES["gift"])
+    text = (drop["text"] + "\n\n") if drop["text"] else ""
+    if closed:
+        e = discord.Embed(title=f"{emoji} {title} — closed", color=discord.Color.light_grey(),
+                          description=f"{text}**{count}** {'person' if count == 1 else 'people'} grabbed **{pfmt(drop['amt'])}** each — "
+                                      f"**{pfmt(drop['amt'] * count)}** given out in total. See you at the next one! 🐾")
+        return e
+    e = discord.Embed(title=f"{emoji} {title}", color=discord.Color(color),
+                      description=f"{text}Everybody can grab **{pfmt(drop['amt'])}** — one each, no matter how many of you there are!\n"
+                                  f"⏰ Ends <t:{drop['end']}:R> (<t:{drop['end']}:t>)")
+    e.set_footer(text="Press the button below · one claim per person")
+    return e
+
+
+def _drop_view(drop_id: str, theme: str, seconds: int, disabled: bool = False) -> discord.ui.View:
+    emoji, _, label, _ = PRESENT_THEMES.get(theme, PRESENT_THEMES["gift"])
+    view = discord.ui.View(timeout=max(60, seconds + 120))              # no callbacks: the raw on_interaction listener handles it
+    view.add_item(discord.ui.Button(label="Closed" if disabled else label, emoji=emoji, custom_id=PD_PREFIX + drop_id,
+                                    style=discord.ButtonStyle.secondary if disabled else discord.ButtonStyle.success, disabled=disabled))
+    return view
+
+
+async def _drop_message(drop: dict) -> discord.Message | None:
+    try:
+        channel = bot.get_channel(drop["ch"]) or await bot.fetch_channel(drop["ch"])
+        return await channel.fetch_message(drop["msg"])
+    except Exception:                      # the drop must still close even if its message can't be reached (deleted, no access ...)
+        logger.warning("Couldn't reach the message of Present Drop %s", drop.get("msg"))
+        return None
+
+
+async def _end_drop(drop_id: str) -> dict | None:
+    """Close a drop (timer ran out, or a manager ended it): no more claims, the button gets disabled, the result is shown."""
+    _drop_tasks.pop(drop_id, None)
+    done = await EXTRAS.drop_finish(drop_id)
+    if done is None:
+        return None
+    msg = await _drop_message(done)
+    if msg is not None:
+        try:
+            await msg.edit(content=None, embed=_drop_embed(done, closed=True, count=done["count"]), view=_drop_view(drop_id, done["theme"], 0, disabled=True))
+        except discord.HTTPException:
+            logger.warning("Couldn't update the closed Present Drop message %s", done["msg"])
+    await log_event(f"🎁 Present Drop `{drop_id}` closed: {done['count']} claimed {done['amt']:,} each ({done['amt'] * done['count']:,} total).")
+    return done
+
+
+async def _drop_timer(drop_id: str) -> None:
+    try:
+        drop = EXTRAS.drops.get(drop_id)
+        if drop is not None:
+            await asyncio.sleep(max(0, drop["end"] - time.time()))
+        await _end_drop(drop_id)
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        logger.exception("Present Drop timer %s failed", drop_id)
+
+
+def _start_drop_timer(drop_id: str) -> None:
+    task = asyncio.create_task(_drop_timer(drop_id))
+    _drop_tasks[drop_id] = task
+    _background_tasks.add(task)
+    task.add_done_callback(_background_tasks.discard)
+
+
+async def _drops_resume() -> None:
+    """After a restart: wait for the database, then carry on every drop that was running (or close the ones that ran out)."""
+    await bot.wait_until_ready()
+    while not EXTRAS.ready:
+        await asyncio.sleep(2)
+    for drop_id in list(EXTRAS.drops):
+        if drop_id not in _drop_tasks:
+            _start_drop_timer(drop_id)
+
+
+async def handle_pd_click(interaction: discord.Interaction, custom_id: str) -> None:
+    async def say(text: str) -> None:
+        await interaction.response.send_message(text, ephemeral=True)
+
+    if not is_allowed_guild(interaction.guild_id):
+        await say("This bot is not configured for this server.")
+        return
+    if not (POINTS.ready and EXTRAS.ready):
+        await say(_POINTS_UNAVAILABLE)
+        return
+    uid = interaction.user.id
+    blocked = frozen_block(uid)
+    if blocked:
+        await say(blocked)
+        return
+    status, drop = await EXTRAS.drop_claim(custom_id[len(PD_PREFIX):], uid)
+    if status == "ok":
+        await say(f"{PRESENT_THEMES.get(drop['theme'], PRESENT_THEMES['gift'])[0]} You grabbed **+{pfmt(drop['amt'])}**! Balance: {pamt(POINTS.points(uid))} 🐾")
+    elif status == "used":
+        await say("You already grabbed this one! 🐾")
+    elif status == "over":
+        await say("⏰ This drop is over. Catch the next one! 🐾")
+    else:
+        await say("I couldn't record that just now. Please try again in a moment.")
+
+
+# ---------------------------------------------------------------------------
 # 🎒 /inventory: everything you own, and equip it without going through the shop
 # ---------------------------------------------------------------------------
 def _owned_in(uid: int, cat: str) -> list[str]:
@@ -10669,7 +10872,7 @@ class CustomizeView(discord.ui.View):
                 for h in history:
                     r = _season_rank(uid, h["label"])
                     sopts.append(discord.SelectOption(label=h["label"][:100], value=h["label"], emoji="🏆", default=h["label"] in chosen,
-                                                      description=(f"You finished #{r}" if r else "You weren't in the top 10")))
+                                                      description=(f"You finished #{r}" if r else "You weren't in the top 25")))
                 self.seasons_select = discord.ui.Select(placeholder="Pick up to 3 seasons to show…", row=1, min_values=0,
                                                         max_values=min(PROFILE_MAX_SEASONS, len(sopts)), options=sopts)
                 self._add(self.seasons_select, self._picked_seasons)
@@ -10765,7 +10968,7 @@ def _customize_text(uid: int, page: str) -> str:
     notes = {
         "look": "A hex colour beats the preset colour, and either beats the colour of your Inspect Card. Colour now: " + color,
         "content": "Untick anything you don't want on your card. Favourite now: " + (cur.replace(chr(10), ' · ') if cur else 'nothing yet'),
-        "seasons": "Pick up to 3 old leaderboard seasons to show your finish (top 10 only) on your card.",
+        "seasons": "Pick up to 3 old leaderboard seasons to show your finish (top 25) on your card.",
         "about": "Your name line: emoji + name. The About me line is shown under it.",
     }
     return (f"**{emoji} Customize your profile — {label}**\n{notes[page]}\n"
@@ -10856,7 +11059,7 @@ _ONLY_TARGET_RE = re.compile(rf"^\?\w+\s+{_MGR_TARGET}\s*$", re.I)
 _MGR_WORDS = {"?give", "?set", "?undo", "?check", "?balances", "?resetspins", "?snapshot", "?mhelp", "?mmhelp",
               "?resetleaderboard", "?resetleaderbord", "?freeze", "?unfreeze", "?frozen", "?backup",
               "?restore", "?announce", "?resetpreview", "?giveitem", "?takeitem",
-              "?newplayertag", "?getplayertag", "?preview", "?addredeem", "?removeredeem", "?redeems", "?customid", "?limitedshop"}
+              "?newplayertag", "?getplayertag", "?preview", "?presentdrop", "?addredeem", "?removeredeem", "?redeems", "?customid", "?limitedshop"}
 # The ONLY text commands a member who has just MILO_ROLE_ID may use (plus "?gamblin schedule list", handled in
 # _handle_gamblin_command). Everything else needs MANAGER_ROLE_ID. This is checked in the handlers, not just hidden in help.
 _LIMITED_WORDS = {"?announce", "?snapshot", "?check", "?balances", "?mmhelp"}
@@ -11505,6 +11708,80 @@ async def _handle_manager_command(message: discord.Message, word: str) -> bool:
         await log_event(f"🛍️ `{word}` by <@{mgr.id}>: <@{member.id}> — {item_label_text} (`{item}`)")
         return
 
+    # ---- ?presentdrop <points> <minutes> [theme] [ping] [message] | end [id] | list ----
+    if word == "?presentdrop":
+        arg = text.split(None, 1)[1].strip() if len(text.split(None, 1)) > 1 else ""
+        sub = arg.split(None, 1)[0].lower() if arg else ""
+        themes = ", ".join(f"`{k}`" for k in PRESENT_THEMES)
+        usage = (f"Usage: `?presentdrop <points each> <minutes> [theme] [ping] [your message]`, e.g. `?presentdrop 50 10 christmas ping Merry Christmas!`\n"
+                 f"Themes: {themes} (default `gift`). `ping` adds @everyone. Max {PRESENT_MAX_AMOUNT:,} points and {PRESENT_MAX_MINUTES} minutes.\n"
+                 "`?presentdrop list` shows running drops · `?presentdrop end [id]` closes one early.")
+        if not (POINTS.ready and EXTRAS.ready):
+            await reply("❌ Points haven't loaded from the database yet — try again in a minute.")
+            return
+        if sub in ("", "list", "status"):
+            if not EXTRAS.drops:
+                await reply("ℹ️ No Present Drop is running.\n" + usage, keep=90)
+                return
+            lines = [f"`{i}` {PRESENT_THEMES.get(d['theme'], PRESENT_THEMES['gift'])[0]} +{d['amt']:,} each · ends <t:{d['end']}:R> · "
+                     f"{len(EXTRAS.drop_claimed.get(i, ()))} claimed · [message](https://discord.com/channels/{d['g']}/{d['ch']}/{d['msg']})"
+                     for i, d in EXTRAS.drops.items()]
+            await message.channel.send("🎁 **Running Present Drops**\n" + "\n".join(lines), allowed_mentions=discord.AllowedMentions.none())
+            return
+        if sub in ("end", "stop"):
+            want = arg.split()[1].lower() if len(arg.split()) > 1 else None
+            if want is None and len(EXTRAS.drops) == 1:
+                want = next(iter(EXTRAS.drops))
+            if want is None or want not in EXTRAS.drops:
+                await reply("❌ Which drop? " + ("Running: " + ", ".join(f"`{i}`" for i in EXTRAS.drops) if EXTRAS.drops else "None is running.") + " Use `?presentdrop end <id>`.")
+                return
+            task = _drop_tasks.pop(want, None)
+            if task is not None:
+                task.cancel()
+            done = await _end_drop(want)
+            await reply(f"✅ Closed drop `{want}`: **{done['count']}** claimed {done['amt']:,} each ({done['amt'] * done['count']:,} total)." if done else "ℹ️ That drop was already closed.")
+            return
+        tok = arg.split()
+        try:
+            amount, minutes = int(tok[0].replace(",", "")), int(re.sub(r"(?i)m(in(ute)?s?)?$", "", tok[1]))
+        except (ValueError, IndexError):
+            await reply(usage, keep=90)
+            return
+        if not 1 <= amount <= PRESENT_MAX_AMOUNT or not 1 <= minutes <= PRESENT_MAX_MINUTES:
+            await reply(f"❌ Points each must be 1-{PRESENT_MAX_AMOUNT:,} and the time 1-{PRESENT_MAX_MINUTES} minutes.")
+            return
+        rest = tok[2:]
+        theme = rest.pop(0).lower() if rest and rest[0].lower() in PRESENT_THEMES else "gift"
+        ping = bool(rest) and rest[0].lower() == "ping"
+        if ping:
+            rest.pop(0)
+        note = discord.utils.escape_mentions(" ".join(rest))[:300]
+        if len(EXTRAS.drops) >= PRESENT_MAX_ACTIVE:
+            await reply(f"❌ {PRESENT_MAX_ACTIVE} drops are already running. Close one with `?presentdrop end <id>` first.")
+            return
+        drop_id = f"{int(time.time()):x}{random.randrange(16 ** 3):03x}"
+        drop = {"g": message.guild.id, "ch": message.channel.id, "msg": 0, "amt": amount, "end": int(time.time()) + minutes * 60,
+                "theme": theme, "text": note, "by": mgr.id}
+        try:
+            sent = await message.channel.send("@everyone" if ping else None, embed=_drop_embed(drop), view=_drop_view(drop_id, theme, minutes * 60),
+                                              allowed_mentions=discord.AllowedMentions(everyone=ping))
+        except discord.HTTPException:
+            await reply("❌ I couldn't post the drop here (do I have permission to send messages and embeds?).")
+            return
+        drop["msg"] = sent.id
+        err = await EXTRAS.drop_create(drop_id, drop)
+        if err:
+            try:
+                await sent.delete()
+            except discord.HTTPException:
+                pass
+            await reply("❌ " + err)
+            return
+        _start_drop_timer(drop_id)
+        await log_event(f"🎁 `?presentdrop` by <@{mgr.id}>: `{drop_id}` {theme}, {amount:,} each for {minutes} min in <#{message.channel.id}>.")
+        await reply(f"✅ Drop `{drop_id}` started: **{amount:,}** each for **{minutes} min**. It closes by itself (or `?presentdrop end {drop_id}`).", keep=30)
+        return
+
     # ---- ?preview item_id: see any design (even ones not in the shop) on yourself; nothing is bought or changed ----
     if word == "?preview":
         parts = text.split()
@@ -11624,6 +11901,7 @@ async def _handle_manager_command(message: discord.Message, word: str) -> bool:
             "`?removeredeem CODE` — delete a custom code · `?redeems` — list codes and how often each was used\n"
             "Permanent defaults: `MILO_GIFTS` (+50), `MILO_TAG` (Zealous tag)"))
         e.add_field(name="🕰️ Limited shop & IDs", inline=False, value=(
+            "`?presentdrop <points> <minutes> [theme] [ping] [message]` — a time-limited gift everybody can grab once (themes: christmas, newyear, birthday, halloween, valentine, easter, party, gift) · `?presentdrop list` · `?presentdrop end [id]`\n"
             "`?preview item_id` — see any design on yourself (even seasonal ones not in the shop), nothing is bought\n"
             "`?customid` — every design / inspect card / tag / 777-style ID, including seasonal and unlisted ones\n"
             "`?limitedshop add <item_id> <price> <start> <end>` — e.g. `add slots_christmas 250 2026-12-01 2026-12-31`\n"
@@ -11819,6 +12097,8 @@ async def on_interaction(interaction: discord.Interaction):
             await handle_pick_click(interaction, custom_id, HiLoSession)
         elif custom_id.startswith(CR_PREFIX):
             await handle_cr_click(interaction, custom_id)
+        elif custom_id.startswith(PD_PREFIX):
+            await handle_pd_click(interaction, custom_id)
         # else: not a button we recognize -- ignore silently.
 
     except Exception:
