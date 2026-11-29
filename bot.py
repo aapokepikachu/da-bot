@@ -529,6 +529,9 @@ class MiloClient(discord.Client):
         daily_games_task = asyncio.create_task(_daily_games_loop())      # the ONE daily-games scheduler
         _background_tasks.add(daily_games_task)
         daily_games_task.add_done_callback(_background_tasks.discard)
+        bonus_task = asyncio.create_task(_bonus_resume())             # carries on timed bonus events after a restart
+        _background_tasks.add(bonus_task)
+        bonus_task.add_done_callback(_background_tasks.discard)
         drops_task = asyncio.create_task(_drops_resume())              # carries on Present Drops that were running before a restart
         _background_tasks.add(drops_task)
         drops_task.add_done_callback(_background_tasks.discard)
@@ -3737,14 +3740,14 @@ def _spin_precheck(uid: int) -> tuple[str, dict]:
 
     day, secs_to_reset = _day_info()
     free_used, _ = POINTS.used(uid, day)
-    if free_used < SLOTS_FREE_SPINS:
+    if free_used < _free_spins():
         return "ok", {"paid": False, "cost": 0, "day": day}
     if _bonus_banked(uid, day) > 0:
         return "ok", {"paid": True, "cost": 0, "day": day}
     if _packs_left(uid, day) > 0:
-        return "empty", {"day": day, "msg": f"🎰 You've used all {SLOTS_FREE_SPINS} free spins today. Buy a bonus pack to get {SLOTS_PACK_SPINS} more."}
+        return "empty", {"day": day, "msg": f"🎰 You've used all {_free_spins()} free spins today. Buy a bonus pack to get {SLOTS_PACK_SPINS} more."}
     return "exhausted", {"msg": (
-        f"🎰 You've used all {SLOTS_FREE_SPINS} free spins and all {SLOTS_PAID_SPINS} bonus spins "
+        f"🎰 You've used all {_free_spins()} free spins and all {SLOTS_PAID_SPINS} bonus spins "
         f"for today. They come back in {_format_wait(secs_to_reset)}!"
     )}
 
@@ -3773,7 +3776,7 @@ def _perform_spin(uid: int, *, paid: bool, cost: int, day: str) -> discord.Embed
     free_used, _ = POINTS.used(uid, day)
     spin_line = "🎁 Bonus pack spin" if paid else "🆓 Free spin"
     footer = (
-        f"Balance: {pamt(POINTS.points(uid))} · Free spins left: {SLOTS_FREE_SPINS - free_used}/{SLOTS_FREE_SPINS} "
+        f"Balance: {pamt(POINTS.points(uid))} · Free spins left: {_free_spins() - free_used}/{_free_spins()} "
         f"· Bonus spins ready: {_bonus_banked(uid, day)}"
     )
     to_jackpot = SLOTS_JACKPOT_PITY_AT - POINTS.jp_count(uid)
@@ -3830,7 +3833,7 @@ _SYMBOL_WORD = {"7️⃣": "777", "⭐": "stars", "🍇": "grapes", "🍉": "mel
 
 def _next_spin_kind(free_used: int, banked: int) -> str | None:
     """What the next spin would be WITHOUT paying for anything: 'free', 'pack' (a bonus spin already bought), or None."""
-    if free_used < SLOTS_FREE_SPINS:
+    if free_used < _free_spins():
         return "free"
     if banked > 0:
         return "pack"
@@ -3870,7 +3873,7 @@ def _batch_embed(uid: int, day: str, spins: list[dict]) -> discord.Embed:
     result = (f"**{len(wins)}** win{'s' if len(wins) != 1 else ''} · total **{pfmt(total)}**"
               + (f" · best: spin {best['n']} (+{best['payout']})" if wins else " · no wins this time — better luck next spins!"))
     free_used, _ = POINTS.used(uid, day)
-    footer = (f"Balance: {pamt(POINTS.points(uid))} · Free spins left: {SLOTS_FREE_SPINS - free_used}/{SLOTS_FREE_SPINS} "
+    footer = (f"Balance: {pamt(POINTS.points(uid))} · Free spins left: {_free_spins() - free_used}/{_free_spins()} "
               f"· Bonus spins ready: {_bonus_banked(uid, day)}")
     to_jackpot = SLOTS_JACKPOT_PITY_AT - POINTS.jp_count(uid)
     if SLOTS_JACKPOT_PITY_AT and to_jackpot <= 25:
@@ -3918,7 +3921,7 @@ async def _send_batch(interaction: discord.Interaction, uid: int, day: str, spin
 
 
 def _slots_panel_text(uid: int, day: str, note: str = "") -> str:
-    free_left = SLOTS_FREE_SPINS - POINTS.used(uid, day)[0]
+    free_left = _free_spins() - POINTS.used(uid, day)[0]
     banked, left = _bonus_banked(uid, day), _packs_left(uid, day)
     ready = free_left + banked
     lines = [note] if note else []
@@ -4097,7 +4100,7 @@ async def points_slash(interaction: discord.Interaction, user: discord.Member | 
         embed.add_field(
             name="🎰 Spins today",
             value=(
-                f"Free: **{SLOTS_FREE_SPINS - free_used}/{SLOTS_FREE_SPINS}** left · "
+                f"Free: **{_free_spins() - free_used}/{_free_spins()}** left · "
                 f"Bonus: **{_bonus_banked(uid, day)}** ready · {_packs_left(uid, day)} pack{'s' if _packs_left(uid, day) != 1 else ''} left to buy ({SLOTS_PACK_SPINS} spins for {pfmt(SLOTS_PACK_COST)})\n"
                 f"Resets in {_format_wait(secs)}."
             ),
@@ -4668,7 +4671,7 @@ async def help_slash(interaction: discord.Interaction):
     embed.add_field(
         name=f"🎰 Slots & {PTS_CAP}",
         value=(
-            f"`/slots` — spin for {PTS_NAME}: **{SLOTS_FREE_SPINS} free spins a day**, then up to "
+            f"`/slots` — spin for {PTS_NAME}: **{_free_spins()} free spins a day**, then up to "
             f"{SLOTS_PAID_SPINS} bonus spins ({SLOTS_PACK_SPINS}-spin packs for {pfmt(SLOTS_PACK_COST)}; buying a pack only adds the spins). "
             f"Every {SLOTS_JACKPOT_PITY_AT}th spin without a 777 **is** a 777! Spin one or all at once.\n"
             f"Match all 3 to win: {payout_line}\n"
@@ -7691,9 +7694,11 @@ def _insurance_offer(uid: int, day: str) -> dict | None:
 
 
 def _daily_card(user: discord.abc.User, uid: int, new_streak: int, old_streak: int, lost: bool, fee: int = 0) -> discord.Embed:
-    reward = _daily_reward(new_streak)
+    reward = _daily_reward_now(new_streak)
+    extra = EXTRAS.event_bonus("daily")
     return _render_daily(style_of(uid, "daily"), user.mention, reward, new_streak, lost, old_streak, fee,
-                         f"Balance: {pamt(POINTS.points(uid))} · Miss a day and the streak resets")
+                         f"Balance: {pamt(POINTS.points(uid))} · Miss a day and the streak resets"
+                         + (f" · 🎉 event bonus +{extra:,} included" if extra else ""))
 
 
 def _insurance_embed(offer: dict) -> discord.Embed:
@@ -7702,8 +7707,8 @@ def _insurance_embed(offer: dict) -> discord.Embed:
                                    f"**{offer['streak']}-day** streak is about to reset.\n"
                                    f"Streak insurance can save it. **Nothing is charged unless you press Restore.**"))
     e.add_field(name="Insurance fee", value=f"**{pamt(offer['fee'])}**\n{STREAK_INSURANCE_PERCENT}% of your {pamt(offer['balance'])}")
-    e.add_field(name="If you restore", value=f"Streak continues: **{offer['streak'] + 1}** days today\nReward: **+{pamt(_daily_reward(offer['streak'] + 1))}**")
-    e.add_field(name="If you don't", value=f"Streak resets to **1**\nReward: **+{pamt(_daily_reward(1))}**")
+    e.add_field(name="If you restore", value=f"Streak continues: **{offer['streak'] + 1}** days today\nReward: **+{pamt(_daily_reward_now(offer['streak'] + 1))}**")
+    e.add_field(name="If you don't", value=f"Streak resets to **1**\nReward: **+{pamt(_daily_reward_now(1))}**")
     return e
 
 
@@ -7718,7 +7723,7 @@ def _chores_text(uid: int, just_did: str) -> str | None:
     if just_did != "daily" and POINTS.daily_state(uid)[0] < day:
         todo.append("`/daily` — your daily reward is waiting")
     if just_did != "slots":
-        left = SLOTS_FREE_SPINS - POINTS.used(uid, day)[0]
+        left = _free_spins() - POINTS.used(uid, day)[0]
         if left > 0:
             todo.append(f"`/slots` — **{left}** free spin{'s' if left != 1 else ''} left")
     if just_did != "lottery" and POINTS.ticket_count(uid, day) == 0:
@@ -7796,7 +7801,7 @@ class StreakInsuranceView(discord.ui.View):
             view.message = await interaction.original_response()
             return
         new_streak = offer["streak"] + 1
-        POINTS.insure_daily(uid, day, new_streak, _daily_reward(new_streak), offer["fee"])      # no awaits since the checks
+        POINTS.insure_daily(uid, day, new_streak, _daily_reward_now(new_streak), offer["fee"])      # no awaits since the checks
         await interaction.response.edit_message(content=f"Streak restored for {pamt(offer['fee'])}.", embed=None, view=None)
         await self._public_card(interaction, _daily_card(self.user, uid, new_streak, offer["streak"], False, offer["fee"]))
         await _send_chores(interaction, "daily")
@@ -7816,7 +7821,7 @@ class StreakInsuranceView(discord.ui.View):
         if last >= day:
             await interaction.response.edit_message(content="You already claimed today.", embed=None, view=None)
             return
-        POINTS.claim_daily(uid, day, 1, _daily_reward(1))
+        POINTS.claim_daily(uid, day, 1, _daily_reward_now(1))
         await interaction.response.edit_message(content="Streak reset — nothing was charged.", embed=None, view=None)
         await self._public_card(interaction, _daily_card(self.user, uid, 1, streak, streak > 1))
         await _send_chores(interaction, "daily")
@@ -7861,7 +7866,7 @@ async def daily_slash(interaction: discord.Interaction):
             view.message = await interaction.original_response()
             return
     new_streak = streak + 1 if last == _day_before(day) else 1
-    POINTS.claim_daily(uid, day, new_streak, _daily_reward(new_streak))
+    POINTS.claim_daily(uid, day, new_streak, _daily_reward_now(new_streak))
     await interaction.response.send_message(embed=_daily_card(interaction.user, uid, new_streak, streak, streak > 1 and new_streak == 1))
     await _send_chores(interaction, "daily")
 
@@ -8584,7 +8589,7 @@ def _reset_announce_embed() -> discord.Embed:
         ask += ": " + " · ".join(f"{t.emoji} {t.label} ×{t.user_daily}" for t in THINK_TIERS)
     lines = [
         f"🎁 `/daily` — claim your free {PTS_NAME} and keep your streak going 🔥",
-        f"🎰 `/slots` — your **{SLOTS_FREE_SPINS} free spins** are back (bonus packs too)",
+        f"🎰 `/slots` — your **{_free_spins()} free spins** are back (bonus packs too)",
         "🎟️ `/lottery` — a new draw is open: buy tickets, one winner takes the whole pot",
         ask,
         f"💸 `/pay` — your {pamt(PAY_DAILY_CAP)} sending limit is back",
@@ -8672,6 +8677,8 @@ def _lottery_embed(uid: int) -> discord.Embed:
             f"A few empty tickets are mixed in, so now and then nobody wins and the pot rolls over."
         ))
     e.add_field(name="💰 Pot right now", value=f"**{pfmt(_lottery_pot(day))}**" + (f"\n({pamt(POINTS.lottery['carry'])} rolled over)" if POINTS.lottery["carry"] else ""))
+    if EXTRAS.event_bonus("lottery"):
+        e.add_field(name="🎉 Bonus event", value=f"**+{pfmt(EXTRAS.event_bonus('lottery'))}** is added to the pot at the draw", inline=False)
     e.add_field(name="🎫 Tickets sold", value=f"**{sold:,}** from {players} player{'s' if players != 1 else ''}")
     chance = (mine / sold) * (1 - _lottery_nowin_chance(sold)) if sold else 0.0
     e.add_field(name=f"Your tickets ({mine}/{LOTTERY_MAX_TICKETS})", inline=False,
@@ -8790,7 +8797,9 @@ def _lottery_draw(day: str, rng: random.Random | None = None) -> dict | None:
         result = dict(base, kind="refund", pot=0, carry=carry)
     else:
         ghosts = rng.choice(LOTTERY_EMPTY_TICKETS)
-        pot = total * LOTTERY_COST + carry
+        bonus = EXTRAS.event_bonus("lottery")                              # a running bonus event adds this to the pot (a refund night adds nothing)
+        pot = total * LOTTERY_COST + carry + bonus
+        base["bonus"] = bonus
         if rng.random() < min(LOTTERY_NOWIN_MAX, ghosts / (total + ghosts)):   # an empty ticket came up: nobody wins
             carry = pot
             result = dict(base, kind="nowin", pot=pot, carry=carry, ghosts=ghosts)
@@ -8813,6 +8822,8 @@ def _lottery_draw(day: str, rng: random.Random | None = None) -> dict | None:
 def _lottery_result_embed(r: dict) -> discord.Embed:
     e = discord.Embed(title=f"🎟️ Lottery draw — {r['day']}", color=discord.Color.gold())
     lines = [f"{r['tickets']:,} ticket{'s' if r['tickets'] != 1 else ''} from {r['players']} player{'s' if r['players'] != 1 else ''} went into the draw."]
+    if r.get("bonus"):
+        lines.append(f"🎉 A bonus event added **{pfmt(r['bonus'])}** to the pot.")
     if r["kind"] == "win":
         lines.append(f"\n🏆 <@{r['winner']}> won the whole pot: **{pfmt(r['pot'])}** 🎉")
         lines.append(f"They held {r['winner_tickets']} of {r['tickets']} tickets.")
@@ -9173,6 +9184,7 @@ EXTRA_KEY_SEASON_HIST = "milo:season:history"
 EXTRA_KEY_COLOR = "milo:profile:color"        # HASH user id -> colour key from PROFILE_COLORS; absent = default blurple
 EXTRA_KEY_PACKS = "milo:slots:packs"          # STRING JSON {"day": "YYYY-MM-DD", "bought": {user id: bonus spins bought today}}
 EXTRA_KEY_FAV = "milo:profile:fav"            # HASH user id -> game kind (slots / bj / duck / roulette); absent = auto (most played)
+EXTRA_KEY_BONUS = "milo:bonusevents"          # HASH event id -> JSON of a running bonus event (deleted when it ends)
 EXTRA_KEY_DROPS = "milo:drops"                 # HASH drop id -> JSON of a running Present Drop (deleted when it ends)
 EXTRA_KEY_DROP_CLAIMED = "milo:drop:claimed:"  # SET <drop id>: user ids that already grabbed it (deleted when it ends)
 EXTRA_KEY_OPTS = "milo:profile:opts"          # HASH user id -> JSON {"bio","hide","av","hex","feat","div","emo","seasons"} (see _clean_profile_opts); absent = defaults
@@ -9245,6 +9257,7 @@ class ExtraData:
         self.color: dict[int, str] = {}                  # /customize: sidebar colour of the /inspect card
         self.opts: dict[int, dict] = {}                  # /customize: about-me text, hidden sections, avatar size of the /inspect card
         self.packs: dict = {"day": "", "bought": {}}     # bonus spins bought today (see _packs_bought)
+        self.bonus_events: dict[str, dict] = {}          # running bonus events: id -> {"n","b":{kind: amount},"end","g","ch","msg","by"}
         self.drops: dict[str, dict] = {}                 # running Present Drops: id -> {"g","ch","msg","amt","end","theme","text","by"}
         self.drop_claimed: dict[str, set[int]] = {}      # drop id -> user ids that grabbed it
         self._drop_lock = asyncio.Lock()
@@ -9372,7 +9385,54 @@ class ExtraData:
             except StoreError:
                 logger.warning("Couldn't delete retired entries from the database (they stay ignored).")
         await self._load_drops(store)
+        await self._load_bonus_events(store)
         self.ready = True
+
+    async def _load_bonus_events(self, store) -> None:
+        res = await store._cmd("HGETALL", EXTRA_KEY_BONUS)
+        events: dict[str, dict] = {}
+        for event_id, raw in _flat_pairs(res):
+            try:
+                d = json.loads(raw)
+                b = {k: int(v) for k, v in d["b"].items() if k in BONUS_KINDS and int(v) > 0}
+                if b:
+                    events[str(event_id)] = {"n": str(d.get("n") or "Bonus event")[:40], "b": b, "end": int(d.get("end") or 0), "g": int(d.get("g") or 0),
+                                             "ch": int(d.get("ch") or 0), "msg": int(d.get("msg") or 0), "by": int(d.get("by") or 0)}
+            except (KeyError, TypeError, ValueError, AttributeError):
+                logger.warning("Ignoring an unreadable bonus event %r in the database", event_id)
+        self.bonus_events.update(events)
+
+    # ---- bonus events (see "🎉 BONUS EVENTS" below) ----------------------------------------------
+    def event_bonus(self, kind: str) -> int:
+        """The extra amount of one kind (daily / slots / lottery) that running events add right now (an expired event adds nothing)."""
+        now = time.time()
+        return sum(e["b"].get(kind, 0) for e in self.bonus_events.values() if e["end"] == 0 or e["end"] > now)
+
+    def event_names(self, kind: str) -> list[str]:
+        now = time.time()
+        return [e["n"] for e in self.bonus_events.values() if e["b"].get(kind) and (e["end"] == 0 or e["end"] > now)]
+
+    async def bonus_create(self, event_id: str, event: dict) -> str | None:
+        async with self._lock:
+            if self.store is not None:
+                try:
+                    await self.store._cmd("HSET", EXTRA_KEY_BONUS, event_id, json.dumps(event, separators=(",", ":")))
+                except StoreError as exc:
+                    return f"I couldn't save that to the database ({exc}). The bonus was not started."
+            self.bonus_events[event_id] = event
+        return None
+
+    async def bonus_finish(self, event_id: str) -> dict | None:
+        async with self._lock:
+            event = self.bonus_events.pop(event_id, None)
+            if event is None:
+                return None
+            if self.store is not None:
+                try:
+                    await self.store._cmd("HDEL", EXTRA_KEY_BONUS, event_id)
+                except StoreError:
+                    logger.warning("Couldn't delete bonus event %s from the database (it is stopped anyway).", event_id)
+            return dict(event, id=event_id)
 
     async def _load_drops(self, store) -> None:
         """Running Present Drops survive a restart: the timer is started again from the saved end time."""
@@ -10288,6 +10348,96 @@ PRESENT_THEMES: dict[str, tuple[str, str, str, int]] = {            # key -> (em
 _drop_tasks: dict[str, asyncio.Task] = {}
 
 
+# ---------------------------------------------------------------------------
+# 🎉 BONUS EVENTS: a manager starts extra rewards (and stops them, or lets a timer stop them). One common mechanism
+# for every occasion: an event is a name + a set of bonuses + an optional end time. To add a NEW kind of bonus,
+# add it to BONUS_KINDS and call EXTRAS.event_bonus("<kind>") wherever it should apply.
+# ---------------------------------------------------------------------------
+BONUS_KINDS: dict[str, tuple[str, str, int]] = {       # kind -> (emoji, what it adds, the most one event may add)
+    "daily": ("🎁", "on every /daily", 10_000),
+    "slots": ("🎰", "free /slots spins a day", 500),
+    "lottery": ("🎟️", "added to every lottery pot", 100_000),
+}
+BONUS_MAX_ACTIVE = 3
+BONUS_MAX_DAYS = 30
+_bonus_tasks: dict[str, asyncio.Task] = {}
+
+
+def _bonus_lines(event: dict) -> list[str]:
+    out = []
+    for kind, n in event["b"].items():
+        emoji, what, _ = BONUS_KINDS[kind]
+        out.append(f"{emoji} **+{n:,}** {what}" if kind == "slots" else f"{emoji} **+{pfmt(n)}** {what}")
+    return out
+
+
+def _bonus_embed(event: dict, ended: bool = False) -> discord.Embed:
+    if ended:
+        return discord.Embed(title=f"🎉 {event['n']} — ended", color=discord.Color.light_grey(),
+                             description="The bonuses are over. Thanks for playing! 🐾\n" + "\n".join(_bonus_lines(event)))
+    when = f"Ends <t:{event['end']}:R> (<t:{event['end']}:f>)" if event["end"] else "Until a manager stops it"
+    e = discord.Embed(title=f"🎉 {event['n']}", color=discord.Color.gold(),
+                      description="Extra rewards are **on**. They apply automatically, nothing to claim!\n\n" + "\n".join(_bonus_lines(event)) + f"\n\n⏰ {when}")
+    e.set_footer(text="Bonus event")
+    return e
+
+
+async def _end_bonus(event_id: str) -> dict | None:
+    """Stop an event for good: the bonuses stop applying, its message says it ended and it is wiped from the database."""
+    _bonus_tasks.pop(event_id, None)
+    done = await EXTRAS.bonus_finish(event_id)
+    if done is None:
+        return None
+    if done["msg"]:
+        msg = await _drop_message({"ch": done["ch"], "msg": done["msg"]})
+        if msg is not None:
+            try:
+                await msg.edit(content=None, embed=_bonus_embed(done, ended=True))
+            except discord.HTTPException:
+                logger.warning("Couldn't update the ended bonus message %s", done["msg"])
+    await log_event(f"🎉 Bonus event `{event_id}` ({done['n']}) ended.")
+    return done
+
+
+async def _bonus_timer(event_id: str) -> None:
+    try:
+        event = EXTRAS.bonus_events.get(event_id)
+        if event is not None and event["end"]:
+            await asyncio.sleep(max(0, event["end"] - time.time()))
+        await _end_bonus(event_id)
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        logger.exception("Bonus event timer %s failed", event_id)
+
+
+def _start_bonus_timer(event_id: str) -> None:
+    task = asyncio.create_task(_bonus_timer(event_id))
+    _bonus_tasks[event_id] = task
+    _background_tasks.add(task)
+    task.add_done_callback(_background_tasks.discard)
+
+
+async def _bonus_resume() -> None:
+    """After a restart: carry on every timed event (and close the ones that ran out while Milo was off)."""
+    await bot.wait_until_ready()
+    while not EXTRAS.ready:
+        await asyncio.sleep(2)
+    for event_id, event in list(EXTRAS.bonus_events.items()):
+        if event["end"] and event_id not in _bonus_tasks:
+            _start_bonus_timer(event_id)
+
+
+def _free_spins() -> int:
+    """Free /slots spins per person today: the normal number plus any running bonus event."""
+    return SLOTS_FREE_SPINS + EXTRAS.event_bonus("slots")
+
+
+def _daily_reward_now(streak: int) -> int:
+    """What /daily pays right now: the normal reward plus any running bonus event."""
+    return _daily_reward(streak) + EXTRAS.event_bonus("daily")
+
+
 def _drop_embed(drop: dict, closed: bool = False, count: int = 0) -> discord.Embed:
     emoji, title, _, color = PRESENT_THEMES.get(drop["theme"], PRESENT_THEMES["gift"])
     text = (drop["text"] + "\n\n") if drop["text"] else ""
@@ -11059,7 +11209,7 @@ _ONLY_TARGET_RE = re.compile(rf"^\?\w+\s+{_MGR_TARGET}\s*$", re.I)
 _MGR_WORDS = {"?give", "?set", "?undo", "?check", "?balances", "?resetspins", "?snapshot", "?mhelp", "?mmhelp",
               "?resetleaderboard", "?resetleaderbord", "?freeze", "?unfreeze", "?frozen", "?backup",
               "?restore", "?announce", "?resetpreview", "?giveitem", "?takeitem",
-              "?newplayertag", "?getplayertag", "?preview", "?presentdrop", "?addredeem", "?removeredeem", "?redeems", "?customid", "?limitedshop"}
+              "?newplayertag", "?getplayertag", "?preview", "?presentdrop", "?bonus", "?addredeem", "?removeredeem", "?redeems", "?customid", "?limitedshop"}
 # The ONLY text commands a member who has just MILO_ROLE_ID may use (plus "?gamblin schedule list", handled in
 # _handle_gamblin_command). Everything else needs MANAGER_ROLE_ID. This is checked in the handlers, not just hidden in help.
 _LIMITED_WORDS = {"?announce", "?snapshot", "?check", "?balances", "?mmhelp"}
@@ -11400,7 +11550,7 @@ async def _handle_manager_command(message: discord.Message, word: str) -> bool:
             await reply(
                 f"🔎 **{member.display_name}**\n"
                 f"Balance **{POINTS.points(uid):,}** · lifetime earned {POINTS.total_earned(uid):,} · {EXTRAS.season_label()}: {EXTRAS.season_earned(uid):,} · leaderboard {_mgr_rank_text(uid)}\n"
-                f"Spins today: {free}/{SLOTS_FREE_SPINS} free, {bonus}/{SLOTS_PAID_SPINS} bonus · unsaved changes: {unsaved}\n"
+                f"Spins today: {free}/{_free_spins()} free, {bonus}/{SLOTS_PAID_SPINS} bonus · unsaved changes: {unsaved}\n"
                 f"Daily streak {POINTS.daily_state(uid)[1]} (last claim {POINTS.daily_state(uid)[0] or 'never'}) · "
                 f"777 pity {POINTS.jp_count(uid)}/{SLOTS_JACKPOT_PITY_AT} · sent today {POINTS.sent_today(uid, day)}/{PAY_DAILY_CAP} · "
                 f"frozen: {'YES 🧊' if uid in POINTS.frozen else 'no'}",
@@ -11708,6 +11858,110 @@ async def _handle_manager_command(message: discord.Message, word: str) -> bool:
         await log_event(f"🛍️ `{word}` by <@{mgr.id}>: <@{member.id}> — {item_label_text} (`{item}`)")
         return
 
+    # ---- ?bonus start "Name" daily +20 slots +5 lottery +200 [hours N | days N | until DATE] [ping] [silent] | stop [id|all] | list ----
+    if word == "?bonus":
+        arg = text.split(None, 1)[1].strip() if len(text.split(None, 1)) > 1 else ""
+        sub = arg.split(None, 1)[0].lower() if arg else ""
+        kinds = ", ".join(f"`{k}` ({BONUS_KINDS[k][1]})" for k in BONUS_KINDS)
+        usage = ('Usage: `?bonus start "Christmas Boost" daily +20 slots +5 lottery +200 days 1` — kinds: ' + kinds + ".\n"
+                 "End time (optional): `hours 12`, `days 2` or `until 2026-12-26` (no end time = it runs until you stop it). Add `ping` for @everyone, `silent` for no announcement.\n"
+                 "`?bonus list` shows running events · `?bonus stop [id|all]` ends them.")
+        if not (POINTS.ready and EXTRAS.ready):
+            await reply("❌ Points haven't loaded from the database yet — try again in a minute.")
+            return
+        if sub in ("", "list", "status"):
+            if not EXTRAS.bonus_events:
+                await reply("ℹ️ No bonus event is running.\n" + usage, keep=90)
+                return
+            lines = [f"`{i}` **{e['n']}** — " + " · ".join(f"{k} +{v:,}" for k, v in e["b"].items())
+                     + (f" · ends <t:{e['end']}:R>" if e["end"] else " · until stopped") for i, e in EXTRAS.bonus_events.items()]
+            await message.channel.send("🎉 **Running bonus events**\n" + "\n".join(lines), allowed_mentions=discord.AllowedMentions.none())
+            return
+        if sub in ("stop", "end"):
+            word2 = arg.split()[1].lower() if len(arg.split()) > 1 else None
+            if word2 == "all":
+                targets = list(EXTRAS.bonus_events)
+            elif word2 is None and len(EXTRAS.bonus_events) == 1:
+                targets = list(EXTRAS.bonus_events)
+            elif word2 in EXTRAS.bonus_events:
+                targets = [word2]
+            else:
+                await reply("❌ Which event? " + ("Running: " + ", ".join(f"`{i}`" for i in EXTRAS.bonus_events) if EXTRAS.bonus_events else "None is running.")
+                            + " Use `?bonus stop <id>` or `?bonus stop all`.")
+                return
+            names = []
+            for event_id in targets:
+                task = _bonus_tasks.pop(event_id, None)
+                if task is not None:
+                    task.cancel()
+                done = await _end_bonus(event_id)
+                if done:
+                    names.append(done["n"])
+            await reply("✅ Stopped: " + (", ".join(f"**{n}**" for n in names) or "nothing (already stopped)") + ". The bonuses no longer apply.")
+            return
+        if sub not in ("start", "add", "new"):
+            await reply(usage, keep=90)
+            return
+        rest = arg.split(None, 1)[1] if len(arg.split(None, 1)) > 1 else ""
+        nm = re.search(r'["“”](.+?)["“”]', rest)
+        name = discord.utils.escape_mentions(" ".join(nm.group(1).split()))[:40] if nm else "Bonus event"
+        if nm:
+            rest = rest[:nm.start()] + " " + rest[nm.end():]
+        amounts: dict[str, int] = {}
+        for kind in BONUS_KINDS:
+            m = re.search(rf"\b{kind}\b\s*[:=]?\s*\+?(\d[\d,]*)", rest, re.I)
+            if m:
+                amounts[kind] = int(m.group(1).replace(",", ""))
+        if not amounts or any(not 1 <= n <= BONUS_KINDS[k][2] for k, n in amounts.items()):
+            limits = ", ".join(f"{k} 1-{BONUS_KINDS[k][2]:,}" for k in BONUS_KINDS)
+            await reply("❌ Give at least one bonus, within its limit (" + limits + ").\n" + usage, keep=90)
+            return
+        end = 0
+        dm = re.search(r"\b(hours?|days?)\s*[:=]?\s*(\d+)\b", rest, re.I)
+        um = re.search(r"\buntil\s*[:=]?\s*(" + _DATE_ARG + ")", rest, re.I)
+        if dm:
+            n = int(dm.group(2)) * (3600 if dm.group(1).lower().startswith("h") else 86400)
+            end = int(time.time()) + n
+        elif um:
+            end = _parse_local_dt(um.group(1), end_of_day=True) or -1
+        if re.search(r"\b(until|hours?|days?)\b", rest, re.I) and not (dm or um):      # an end time was meant but not understood: never start an open-ended event by accident
+            await reply("❌ I didn't understand the end time. Use `hours 12`, `days 2` or `until 2026-12-26`.")
+            return
+        if end == -1 or (end and not time.time() < end <= time.time() + BONUS_MAX_DAYS * 86400 + 60):
+            await reply(f"❌ The end time must be in the future and within {BONUS_MAX_DAYS} days.")
+            return
+        if len(EXTRAS.bonus_events) >= BONUS_MAX_ACTIVE:
+            await reply(f"❌ {BONUS_MAX_ACTIVE} bonus events are already running. Stop one with `?bonus stop <id>` first.")
+            return
+        ping = bool(re.search(r"\bping\b", rest, re.I))
+        silent = bool(re.search(r"\bsilent\b", rest, re.I))
+        event_id = f"{int(time.time()):x}{random.randrange(16 ** 3):03x}"
+        event = {"n": name, "b": amounts, "end": end, "g": message.guild.id, "ch": message.channel.id, "msg": 0, "by": mgr.id}
+        sent = None
+        if not silent:
+            try:
+                sent = await message.channel.send("@everyone" if ping else None, embed=_bonus_embed(event), allowed_mentions=discord.AllowedMentions(everyone=ping))
+            except discord.HTTPException:
+                await reply("❌ I couldn't post the announcement here (use `silent` to start without one).")
+                return
+            event["msg"] = sent.id
+        err = await EXTRAS.bonus_create(event_id, event)
+        if err:
+            if sent is not None:
+                try:
+                    await sent.delete()
+                except discord.HTTPException:
+                    pass
+            await reply("❌ " + err)
+            return
+        if end:
+            _start_bonus_timer(event_id)
+        await log_event(f"🎉 `?bonus` by <@{mgr.id}>: `{event_id}` **{name}** " + ", ".join(f"{k} +{v:,}" for k, v in amounts.items())
+                        + (f" until <t:{end}:f>" if end else " (until stopped)"))
+        await reply(f"✅ Bonus event `{event_id}` started: " + ", ".join(f"{k} +{v:,}" for k, v in amounts.items())
+                    + (f", ends <t:{end}:R>." if end else f". It runs until you stop it: `?bonus stop {event_id}`."), keep=30)
+        return
+
     # ---- ?presentdrop <points> <minutes> [theme] [ping] [message] | end [id] | list ----
     if word == "?presentdrop":
         arg = text.split(None, 1)[1].strip() if len(text.split(None, 1)) > 1 else ""
@@ -11902,6 +12156,7 @@ async def _handle_manager_command(message: discord.Message, word: str) -> bool:
             "Permanent defaults: `MILO_GIFTS` (+50), `MILO_TAG` (Zealous tag)"))
         e.add_field(name="🕰️ Limited shop & IDs", inline=False, value=(
             "`?presentdrop <points> <minutes> [theme] [ping] [message]` — a time-limited gift everybody can grab once (themes: christmas, newyear, birthday, halloween, valentine, easter, party, gift) · `?presentdrop list` · `?presentdrop end [id]`\n"
+            "`?bonus start \"Name\" daily +20 slots +5 lottery +200 [hours N|days N|until DATE]` — extra rewards for an event (daily reward, free slots spins, lottery pot) · `?bonus list` · `?bonus stop [id|all]`\n"
             "`?preview item_id` — see any design on yourself (even seasonal ones not in the shop), nothing is bought\n"
             "`?customid` — every design / inspect card / tag / 777-style ID, including seasonal and unlisted ones\n"
             "`?limitedshop add <item_id> <price> <start> <end>` — e.g. `add slots_christmas 250 2026-12-01 2026-12-31`\n"

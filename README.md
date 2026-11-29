@@ -8,9 +8,9 @@ A single-server, **cat-themed** Discord bot written in **Python 3.12+** with **d
 - **A points economy** (this server calls the currency *Yarns*): `/slots` with 25 free spins a day, `/daily` with streak insurance, `/pay`, a one-winner `/lottery`, and a seasonal `/leaderboard` (Sections 7–10).
 - **Gamblin:** button-only betting events: Slots, Blackjack, Duck Race, Roulette, Crash, Lucky Dice and Higher or Lower, started by a manager or by the daily schedule (Sections 14–18).
 - **A cosmetic shop and profiles:** designs for Milo's messages, **Inspect Cards**, **Player tags**, `/inventory`, `/inspect`, `/customize`, redeem codes and a limited-time shop (Sections 11–12).
-- **Events:** the **Present Drop**, a themed, time-limited gift for everybody, plus scheduled daily games and the midnight "everything has reset" post (Sections 19–20).
-- **A hidden manager toolbox** of `?` commands: points, items, tags, backups, drops and more (Sections 21–22).
-- **Utility and fun:** a persistent ✔️ Interested button on `/join`, self-assign roles, a welcome message, `/ask` (AI, via Groq) with thinking buttons, and many commands that use free, keyless public APIs with graceful fallbacks (Sections 23–27).
+- **Events:** the **Present Drop** (a themed, time-limited gift for everybody), **bonus events** (a manager switches extra daily points, free spins and lottery pot on and off), scheduled daily games and the midnight "everything has reset" post (Sections 19–21).
+- **A hidden manager toolbox** of `?` commands: points, items, tags, backups, drops and more (Sections 22–23).
+- **Utility and fun:** a persistent ✔️ Interested button on `/join`, self-assign roles, a welcome message, `/ask` (AI, via Groq) with thinking buttons, and many commands that use free, keyless public APIs with graceful fallbacks (Sections 24–28).
 - **Safe by default:** secrets stay in environment variables, never in code; points are virtual only.
 
 ## Contents
@@ -42,27 +42,28 @@ A single-server, **cat-themed** Discord bot written in **Python 3.12+** with **d
 - [17. Roulette 🎡](#17-roulette-)
 - [18. Crash 🚀, Lucky Dice 🎲 and Higher or Lower 🎴](#18-crash--lucky-dice--and-higher-or-lower-)
 - [19. Present Drop (time-limited gifts for everyone)](#19-present-drop-time-limited-gifts-for-everyone)
-- [20. The midnight "everything has reset" announcement](#20-the-midnight-everything-has-reset-announcement)
+- [20. Bonus events (extra rewards on demand)](#20-bonus-events-extra-rewards-on-demand)
+- [21. The midnight "everything has reset" announcement](#21-the-midnight-everything-has-reset-announcement)
 
 **Part 4 · Manager guide**
 
-- [21. Hidden `?` commands (the manager guide)](#21-hidden--commands-the-manager-guide)
-- [22. Log channel, backups and the safety net](#22-log-channel-backups-and-the-safety-net)
-- [23. Self-assign roles with `?rolemenu`](#23-self-assign-roles-with-rolemenu)
-- [24. The /join games (`JOIN_GAMES`) and the Interested button](#24-the-join-games-join_games-and-the-interested-button)
+- [22. Hidden `?` commands (the manager guide)](#22-hidden--commands-the-manager-guide)
+- [23. Log channel, backups and the safety net](#23-log-channel-backups-and-the-safety-net)
+- [24. Self-assign roles with `?rolemenu`](#24-self-assign-roles-with-rolemenu)
+- [25. The /join games (`JOIN_GAMES`) and the Interested button](#25-the-join-games-join_games-and-the-interested-button)
 
 **Part 5 · AI and lookups**
 
-- [25. `/ask` in plain English (copy this into a rules/info channel if you like)](#25-ask-in-plain-english-copy-this-into-a-rulesinfo-channel-if-you-like)
-- [26. The thinking buttons (🧠 Think harder / 🔮 Second opinion)](#26-the-thinking-buttons--think-harder---second-opinion)
-- [27. `/react` sources, safety, and what to do if one misbehaves](#27-react-sources-safety-and-what-to-do-if-one-misbehaves)
+- [26. `/ask` in plain English (copy this into a rules/info channel if you like)](#26-ask-in-plain-english-copy-this-into-a-rulesinfo-channel-if-you-like)
+- [27. The thinking buttons (🧠 Think harder / 🔮 Second opinion)](#27-the-thinking-buttons--think-harder---second-opinion)
+- [28. `/react` sources, safety, and what to do if one misbehaves](#28-react-sources-safety-and-what-to-do-if-one-misbehaves)
 
 **Part 6 · Running it**
 
-- [28. Where data lives, saving and redeploying](#28-where-data-lives-saving-and-redeploying)
-- [29. Troubleshooting](#29-troubleshooting)
-- [30. Testing](#30-testing)
-- [31. Limitations and assumptions](#31-limitations-and-assumptions)
+- [29. Where data lives, saving and redeploying](#29-where-data-lives-saving-and-redeploying)
+- [30. Troubleshooting](#30-troubleshooting)
+- [31. Testing](#31-testing)
+- [32. Limitations and assumptions](#32-limitations-and-assumptions)
 
 ---
 
@@ -153,7 +154,7 @@ You should see log lines like `Logged in as Milo#1234`, `Connected to 1 guild(s)
 
 - Render Free Web Services can **spin down after ~15 minutes** of no incoming HTTP/WebSocket traffic, and take roughly a minute to spin back up.
 - Render can restart the service at any time; Free services get **750 instance hours per calendar month**.
-- The filesystem is **ephemeral** — nothing written to disk survives a restart, redeploy, or spin-down. That is why Milo keeps its data in a free Upstash Redis database (Section 28) and writes nothing to disk.
+- The filesystem is **ephemeral** — nothing written to disk survives a restart, redeploy, or spin-down. That is why Milo keeps its data in a free Upstash Redis database (Section 29) and writes nothing to disk.
 - This bot is **not guaranteed to be online 24/7** on the Free plan, and it does not use any hacky "keep-alive" tricks to fake that.
 
 ## 5. Environment variables
@@ -184,11 +185,11 @@ Set these in `.env` locally or in Render's Environment tab. `.env.example` has a
 |---|---|---|
 | `MANAGER_ROLE_ID` | Optional | The Manager role: every hidden `?` command. `?rolemenu` and the whole manager toolbox are disabled if blank. |
 | `MILO_ROLE_ID` | Optional | A limited role. Can use only `?send`, `?announce`, `?snapshot`, `?check`, `?balances` and `?gamblin schedule list` (see `?mmhelp`). Everything that changes data needs `MANAGER_ROLE_ID`. |
-| `SELF_ROLES` | Optional | Self-assignable roles for `?rolemenu`, as `ROLE_ID\|Label\|Emoji,...`. `?rolemenu` has nothing to post if blank (Section 23). |
-| `JOIN_GAMES` | Optional | The games `/join` offers: `ROLE_ID\|Name\|Emoji\|Call to action,...` (emoji and call-to-action optional). Unset = VBL + Minecraft. See Section 24. |
+| `SELF_ROLES` | Optional | Self-assignable roles for `?rolemenu`, as `ROLE_ID\|Label\|Emoji,...`. `?rolemenu` has nothing to post if blank (Section 24). |
+| `JOIN_GAMES` | Optional | The games `/join` offers: `ROLE_ID\|Name\|Emoji\|Call to action,...` (emoji and call-to-action optional). Unset = VBL + Minecraft. See Section 25. |
 | `WELCOME_CHANNEL_ID` | Optional | Channel where new-member welcome messages post. Welcome feature is skipped if blank. |
-| `LOG_CHANNEL_ID` | Optional | A private staff channel where Milo logs manager actions, Gamblin results, drops, save problems, online/offline notices, nightly backups and everyone's points at the reset. See Section 22. |
-| `RESET_ANNOUNCE_CHANNEL_ID` | Optional | Your #general (or any channel). At 12:00 AM `LIMIT_RESET_TZ` Milo posts "everything has reset" with an @everyone ping; 777 shout-outs also go here. Off if unset. See Section 20. |
+| `LOG_CHANNEL_ID` | Optional | A private staff channel where Milo logs manager actions, Gamblin results, drops, save problems, online/offline notices, nightly backups and everyone's points at the reset. See Section 23. |
+| `RESET_ANNOUNCE_CHANNEL_ID` | Optional | Your #general (or any channel). At 12:00 AM `LIMIT_RESET_TZ` Milo posts "everything has reset" with an @everyone ping; 777 shout-outs also go here. Off if unset. See Section 21. |
 | `ASK_CHANNEL_IDS` | Optional | Channel ID(s) where `/ask` is allowed, comma-separated. Anywhere else, `/ask` politely points people to the allowed channel(s) and uses no AI budget. Threads inside an allowed channel count. Blank = every channel. To get an ID: Discord Settings → Advanced → Developer Mode on, then right-click the channel → Copy Channel ID. |
 | `SLOTS_CHANNEL_IDS` | Optional | Channel ID(s) where `/slots` is allowed, comma-separated. Anywhere else `/slots` points people to the right channel and spends nothing. Blank = every channel. |
 | `GAMBLIN_CHANNEL_ID` | Needed for Gamblin | The channel Gamblin runs in. Without it `?gamblin` just tells the manager to set it. See Section 14. |
@@ -257,7 +258,7 @@ Set these in `.env` locally or in Render's Environment tab. `.env.example` has a
 | `SECOND_USER_DAILY` / `SECOND_GLOBAL_DAILY` | Optional | Same, for 🔮. Defaults `2` / `25`. |
 | `CAT_API_KEY` | Optional | Free key from [thecatapi.com/signup](https://thecatapi.com/signup), needed for `/catbreed`. The command is disabled with a clear message if blank. |
 | `API_USER_AGENT` | Optional | The name Milo gives the gif sites when it asks them for a gif (nekos.best insists on a real one). The default is fine; set something like `MiloBot/1.0 (https://github.com/you/da-bot)` to be tidy. |
-| `REACT_DISABLE` / `REACT_BLOCK` | Optional | `REACT_DISABLE=purrbot` switches whole gif sources off (names: `otakugifs`, `nekosbest`, `gifukai`, `purrbot`). `REACT_BLOCK=bully,glomp` hides individual reactions. See Section 27. |
+| `REACT_DISABLE` / `REACT_BLOCK` | Optional | `REACT_DISABLE=purrbot` switches whole gif sources off (names: `otakugifs`, `nekosbest`, `gifukai`, `purrbot`). `REACT_BLOCK=bully,glomp` hides individual reactions. See Section 28. |
 
 ---
 
@@ -269,7 +270,7 @@ Set these in `.env` locally or in Render's Environment tab. `.env.example` has a
 
 | Command | Description |
 |---|---|
-| `/join game:<name>` | Posts a looking-for-players message with a green ✔️ Interested button and pings that game's role. The games, their roles and their wording come from the `JOIN_GAMES` env var (Section 24). Out of the box it's **VBL** and **Minecraft**, exactly as before. Add `message:<text>` for a custom note. |
+| `/join game:<name>` | Posts a looking-for-players message with a green ✔️ Interested button and pings that game's role. The games, their roles and their wording come from the `JOIN_GAMES` env var (Section 25). Out of the box it's **VBL** and **Minecraft**, exactly as before. Add `message:<text>` for a custom note. |
 | `/join game:<choice> message:your text` | Same as above, with an optional custom message appended. Rate-limited to once per 30s per user. |
 | `/serverinfo` | Shows info about the current server. |
 | `/userinfo user:<member>` | Shows info about a member (defaults to yourself). |
@@ -299,7 +300,7 @@ Set these in `.env` locally or in Render's Environment tab. `.env.example` has a
 | `/riddle` | A random riddle; the answer is hidden behind a "Reveal Answer" button (ephemeral, only you see it). |
 | `/yesno` | A random yes/no answer with a reaction gif, via [yesno.wtf](https://yesno.wtf). |
 | `/reactions` | Shows the full list of every reaction `/react` knows (only you see it), because the dropdown can only show 25 suggestions at a time. |
-| `/react reaction:<search> user:<member>` | An anime reaction gif aimed at someone: hug, slap, pat, wave, handhold, cry, dance, punch, wink and **100+ more** (108 right now). Milo picks **randomly between 4 sources** (otakugifs, nekos.best, Gifukai, PurrBot) and quietly switches to another if one is down. Start typing in the `reaction` field to search (with nothing typed it shows the 25 most popular; Discord can't show more than 25 at once, so use `/reactions` for the full list); a 🖼️ marks reactions that are still pictures. Section 27. |
+| `/react reaction:<search> user:<member>` | An anime reaction gif aimed at someone: hug, slap, pat, wave, handhold, cry, dance, punch, wink and **100+ more** (108 right now). Milo picks **randomly between 4 sources** (otakugifs, nekos.best, Gifukai, PurrBot) and quietly switches to another if one is down. Start typing in the `reaction` field to search (with nothing typed it shows the 25 most popular; Discord can't show more than 25 at once, so use `/reactions` for the full list); a 🖼️ marks reactions that are still pictures. Section 28. |
 | `/throw user:<member>` | Throw a random absurdly-specific item at someone (or a random nearby person if left blank) — a Roomba fighting a cat, a Nokia 3310, a printer jam of biblical proportions, etc. Mirrors YAGPDB's own `/fun throw`: 5% chance of a triple throw, 10% chance of a double, otherwise a single. |
 | `/grouptrivia` | A live group round: everyone in the channel can answer the same question. What each person picked stays secret, but their name appears in a visibly growing "answered so far" list the moment they lock one in. After 60 seconds, the correct answer and everyone who got it right are revealed. No database — all state lives in memory for that 60-second window only. |
 
@@ -347,7 +348,7 @@ Set these in `.env` locally or in Render's Environment tab. `.env.example` has a
 
 | Command | Description |
 |---|---|
-| `/ask question:<text>` | Ask Milo a quick question (up to 300 characters), answered by `openai/gpt-oss-20b` via [Groq](https://console.groq.com) in Milo's cat-themed voice. **Requires `GROQ_API_KEY`** (free, no credit card). Can be limited to certain channels (`ASK_CHANNEL_IDS`), has a 15-second per-person cooldown, and shows an "AI can be wrong" footer. Under each answer, optional **🧠 Think harder** / **🔮 Second opinion** buttons re-ask the question with a smarter model — only the asker can press them, for 10 minutes, with daily limits (see Section 26). Milo knows his own birthday and, if asked, that he's male. |
+| `/ask question:<text>` | Ask Milo a quick question (up to 300 characters), answered by `openai/gpt-oss-20b` via [Groq](https://console.groq.com) in Milo's cat-themed voice. **Requires `GROQ_API_KEY`** (free, no credit card). Can be limited to certain channels (`ASK_CHANNEL_IDS`), has a 15-second per-person cooldown, and shows an "AI can be wrong" footer. Under each answer, optional **🧠 Think harder** / **🔮 Second opinion** buttons re-ask the question with a smarter model — only the asker can press them, for 10 minutes, with daily limits (see Section 27). Milo knows his own birthday and, if asked, that he's male. |
 
 ### Utility
 
@@ -363,7 +364,7 @@ Set these in `.env` locally or in Render's Environment tab. `.env.example` has a
 |---|---|
 | `/help` | Shows the full command list (minus all the hidden `?` commands). |
 
-The hidden `?` commands (Manager and Milo role) are not slash commands, never appear in the `/` picker or in `/help`, and are all listed in **Section 21**.
+The hidden `?` commands (Manager and Milo role) are not slash commands, never appear in the `/` picker or in `/help`, and are all listed in **Section 22**.
 
 ## 7. Points and `/slots`
 
@@ -393,7 +394,7 @@ Points are **virtual only** — they can't be bought or cashed out. Keep it that
 
 > You get **25 free spins a day** (they reset at midnight IST). Match all three symbols to win points — 7️⃣ pays the most. After your free spins you can buy up to 10 bonus spins for 5 points each. If you go a long time without winning, Milo gives you a small guaranteed win. Check `/points` for your balance and `/leaderboard` for the top 10 — earn 1,000 points in total to get on it. Points are just for fun.
 
-*How points are saved, and how to redeploy safely: Section 28.*
+*How points are saved, and how to redeploy safely: Section 29.*
 
 ## 8. Daily rewards, paying friends, stats, and safety tools
 
@@ -509,12 +510,12 @@ Colour order: a **hex colour** beats a **preset colour**, which beats the **colo
 A tag is a badge such as `💎 Luxurious` shown after your name on `/inspect` and on **every leaderboard**. Equip one in `/inventory`. Three can be bought (see the table); `❤️‍🔥 Zealous` comes from the `MILO_TAG` code.
 
 **Custom tags (managers).**
-- `?newplayertag "🥇 S00 Rank 1" @user` makes a one-off tag for that person (2–40 characters, one line, emoji welcome) and equips it if they wear no tag yet. Giving the same text to a second person reuses the same tag.
+- `?newplayertag "🥇 S00 Rank 1" @user` makes a one-off tag for that person (2–41 characters, one line, emoji welcome) and equips it if they wear no tag yet. Giving the same text to a second person reuses the same tag.
 - `?getplayertag @user` lists every tag they own (shop, reward and custom) with IDs, and which one is equipped.
 - `?takeitem @user item_id` removes one. When the **last owner** of a custom tag loses it, nothing is left in the database.
 - A custom tag's text lives inside each owner's own shop record, so it is saved and backed up (`?backup` / `?restore`) with that player.
 
-Managers can also use `?giveitem`, `?takeitem` and `?preview item_id` (see any design, even seasonal ones, on yourself without buying) — Section 21.
+Managers can also use `?giveitem`, `?takeitem` and `?preview item_id` (see any design, even seasonal ones, on yourself without buying) — Section 22.
 
 ## 12. Redeem codes, the limited shop and discounts
 
@@ -640,7 +641,7 @@ Pick **🦆 Duck Race** in `?gamblin`. **3 races** by default (`GAMBLIN_DUCK_ROU
 
 ## 17. Roulette 🎡
 
-Pick **🎡 Roulette** in `?gamblin`. **4 spins** by default (`GAMBLIN_RL_ROUNDS`). It's a real **European wheel**: numbers 0–36, one green 0.
+Pick **🎡 Roulette** in `?gamblin`. **4 spins** by default (`GAMBLIN_RL_ROUNDS`). It's a real **European wheel**: numbers 0–37, one green 0.
 
 **Each spin:**
 1. **Betting (40s):** press **💰 Place bets**. You can place **up to 5 bets per spin**, one after another (the panel has an **➕ Add another bet** button).
@@ -650,9 +651,9 @@ Pick **🎡 Roulette** in `?gamblin`. **4 spins** by default (`GAMBLIN_RL_ROUNDS
 |---|---|---|
 | 🔴 Red / ⚫ Black | red / black numbers | **x2** |
 | Odd / Even | odd / even numbers | **x2** |
-| 1–18 / 19–36 | low / high | **x2** |
-| 1st / 2nd / 3rd dozen | 1–12 / 13–24 / 25–36 | **x3** |
-| 🎯 Number | one exact number 0–36 (you type it in a popup) | **x36** |
+| 1–18 / 19–37 | low / high | **x2** |
+| 1st / 2nd / 3rd dozen | 1–12 / 13–25 / 25–37 | **x3** |
+| 🎯 Number | one exact number 0–37 (you type it in a popup) | **x36** |
 
 3. **Spin:** the wheel animates, the ball lands, and every bet is settled and shown. The last 10 numbers are shown on the table.
 
@@ -712,7 +713,44 @@ Milo posts the drop in the channel where you typed the command, with a live coun
 ### Ideas
 Christmas, New Year, a birthday, a server milestone, a thank-you after downtime, or a surprise "first 10 minutes of the weekend" gift.
 
-## 20. The midnight "everything has reset" announcement
+## 20. Bonus events (extra rewards on demand)
+
+A **bonus event** is a set of extra rewards that a manager switches on and off. It is one common mechanism, so the same command serves Christmas, New Year, a birthday, a server milestone or a "sorry for the downtime" day. Nothing has to be claimed: the bonuses apply by themselves while the event runs.
+
+### What can be boosted
+| Kind | What it adds | Where players see it | Most per event |
+|---|---|---|---|
+| `daily` | extra points on **every `/daily` claim** | the daily card footer says "event bonus +20 included" | 10,000 |
+| `slots` | extra **free `/slots` spins** per person per day | `/slots`, `/points` and the spin panel show the new total (e.g. 30 free spins instead of 25) | 500 |
+| `lottery` | extra points **added to the pot** at each draw | `/lottery` shows a "Bonus event" line; the draw result says a bonus event added it | 100,000 |
+
+### Starting and stopping (managers)
+```
+?bonus start "Christmas Boost" daily +20 slots +5 lottery +200 days 1
+```
+- The name goes in quotes (optional, up to 40 characters; default "Bonus event"). Give **at least one** kind; any mix is fine.
+- **End time (optional):** `hours 12`, `days 2` or `until 2026-12-26` (an end date with no time lasts to the end of that day). With **no end time the event runs until you stop it**. The longest is 30 days. An end time Milo can't read is refused, so a typo can never start an event with no end by accident.
+- `ping` adds an `@everyone` ping to the announcement; `silent` starts it with no announcement at all.
+- Milo posts an announcement in the channel where you typed the command, with the bonuses and a live "ends in…" time. When the event ends, that message is edited to say it ended.
+- `?bonus list` shows running events (ID, bonuses, end time).
+- `?bonus stop` ends the only running event; with several use `?bonus stop <id>` or `?bonus stop all`. The bonuses stop applying immediately.
+- Up to **3 events** can run at once and they **add together** (two events with `daily +10` give +20). Only full managers (`MANAGER_ROLE_ID`) can use it.
+
+### How each bonus works
+- **daily:** added to the reward of every claim during the event, including restored-streak and fresh-start claims. It counts as part of the daily reward, so it also counts towards the leaderboard's earned total. The "come back tomorrow for…" line shows the normal reward, because tomorrow may not have the bonus.
+- **slots:** the daily free-spin limit becomes 25 + N for as long as the event runs. If the event stops after someone has already used more than the normal 25 free spins today, they simply have no free spins left (the next spin needs a bonus pack); nothing is taken back.
+- **lottery:** at each draw while the event runs, N is added to the pot (**every night** the event is active, not just once). It is added only when a draw really happens: a night with fewer than `LOTTERY_MIN_PLAYERS` players is refunded with no bonus, and a night with no tickets adds nothing. If an empty ticket comes up, the bonus rolls over with the rest of the pot. The bonus is paid out of thin air like any event reward, so it is not taken from anyone.
+
+### Safety
+- A running event is saved in `milo:bonusevents` and **survives a restart**. A timed event keeps its timer; one that ran out while Milo was offline is closed when Milo comes back, and an expired event never gives a bonus even before it is cleaned up.
+- When an event ends, it is **deleted from the database**, so nothing is left stored.
+- If the database can't be reached when you start one, nothing starts (and the announcement is removed).
+- Start and end are written to the log channel.
+
+### Adding a new kind of bonus (for the developer)
+Add it to `BONUS_KINDS` in `bot.py` (emoji, wording, maximum) and call `EXTRAS.event_bonus("<kind>")` wherever it should apply; the command, announcement, list, limits, storage and timers all work for it with no further change.
+
+## 21. The midnight "everything has reset" announcement
 
 Set **`RESET_ANNOUNCE_CHANNEL_ID`** to your #general channel ID and, **at 12:00 AM sharp** (`LIMIT_RESET_TZ`, default India time, the same moment the daily limits actually reset), Milo posts one message that pings `@everyone`:
 
@@ -736,7 +774,7 @@ The numbers come from your settings, so it stays correct if you change `SLOTS_FR
 
 # Part 4 · Manager guide
 
-## 21. Hidden `?` commands (the manager guide)
+## 22. Hidden `?` commands (the manager guide)
 
 All `?` commands are **hidden, plain-text** commands: they never appear in Discord's `/` picker or in `/help`, and anyone without the right role gets silence. Most delete your command message so chat stays clean. Type `?mhelp` (Manager) or `?mmhelp` (Milo role) for a short version in Discord.
 
@@ -755,7 +793,7 @@ If neither role is configured `?send` is disabled; if `MANAGER_ROLE_ID` isn't se
 |---|---|
 | `?send <message>` | Posts `<message>` as Milo, then deletes your command. (Manager or Milo role.) |
 | `?announce Title \| message` | Posts a tidy embed as Milo. Add `--ping` to ping @everyone and/or a `#channel` to post elsewhere: `?announce --ping #general Movie night \| 8pm in voice!`. Without a `\|` the whole text is the message. (Manager or Milo role.) |
-| `?rolemenu` | Posts the self-assign roles embed + buttons in this channel (Section 23). |
+| `?rolemenu` | Posts the self-assign roles embed + buttons in this channel (Section 24). |
 
 ### Games and events
 | Command | What it does |
@@ -763,8 +801,9 @@ If neither role is configured `?send` is disabled; if `MANAGER_ROLE_ID` isn't se
 | `?gamblin` / `?gamblin stop` / `?gamblin slots\|bj\|duck\|roulette\|crash\|dice\|hilo` | Starts (button picker or shortcut) or ends a Gamblin game in `GAMBLIN_CHANNEL_ID` (Section 14). |
 | `?gamblin schedule <game> <time>` / `schedule list` / `schedule cancel` | Announces and auto-starts a game at a time (`in 30m`, `8pm`, `20:00`). `list` is also open to the Milo role. |
 | `?presentdrop <points> <minutes> [theme] [ping] [message]` · `?presentdrop list` · `?presentdrop end [id]` | The time-limited gift for everyone (Section 19). |
+| `?bonus start "Name" daily +20 slots +5 lottery +200 [hours N\|days N\|until DATE] [ping] [silent]` · `?bonus list` · `?bonus stop [id\|all]` | Starts and stops extra rewards for an event: more `/daily` points, more free `/slots` spins, more in the lottery pot (Section 20). |
 | `?resetleaderboard sname:<name> snum:<number>` | Archives the season and starts a new one (Section 10). |
-| `?resetpreview` | Shows the midnight announcement without pinging anyone (Section 20). |
+| `?resetpreview` | Shows the midnight announcement without pinging anyone (Section 21). |
 
 ### Points and people
 | Command | What it does |
@@ -777,8 +816,8 @@ If neither role is configured `?send` is disabled; if `MANAGER_ROLE_ID` isn't se
 | `?freeze @user [reason]` / `?unfreeze @user` / `?frozen` | A frozen person can't earn, gamble or trade (`/slots`, `/daily`, `/pay`, Gamblin, drops, the shop). Saved to the database. `?frozen` lists them. |
 | `?resetspins @user` | Gives someone today's free + bonus spins back (and clears their cooldown/pity). |
 | `?snapshot` | Posts everyone's points to the log channel right now. (Manager or Milo role.) |
-| `?updateDB` | **Saves everyone's points to Upstash right now** and replies `✅ Saved N people's points… Safe to redeploy`, or `❌ NOT saved… Don't redeploy yet`. Run it before every redeploy (Section 28). |
-| `?backup` / `?restore` | Post / load a backup file (Section 22). |
+| `?updateDB` | **Saves everyone's points to Upstash right now** and replies `✅ Saved N people's points… Safe to redeploy`, or `❌ NOT saved… Don't redeploy yet`. Run it before every redeploy (Section 29). |
+| `?backup` / `?restore` | Post / load a backup file (Section 23). |
 
 ### Items, tags and codes
 | Command | What it does |
@@ -793,7 +832,7 @@ If neither role is configured `?send` is disabled; if `MANAGER_ROLE_ID` isn't se
 
 **What these change:** balances only. `?give` / `?set` never touch the all-time "total earned", so the top-earners board stays fair. Changes are saved with the normal 5-minute autosave (or instantly with `?updateDB`). The points commands are blocked while Gamblin is running so held bets can't be disturbed.
 
-## 22. Log channel, backups and the safety net
+## 23. Log channel, backups and the safety net
 
 ### The log channel (`LOG_CHANNEL_ID`, optional)
 Make a private staff channel, give Milo **Send Messages + Embed Links** there, and set `LOG_CHANNEL_ID`. If it's empty, logging is simply off. Milo posts there:
@@ -808,7 +847,7 @@ Cost: the log channel uses **0 Upstash commands** — it's all from memory.
 ### Backups and the safety net
 - **`?backup`** posts a backup file (balances, earned, 777 counters, streaks, Gamblin stats, frozen list, shop ownership **including custom tags**) to the log channel. Milo also posts one **every night** next to the points snapshot. Needs `LOG_CHANNEL_ID`.
 - **`?restore`**: attach a backup file to your `?restore` message. Milo checks the file, shows what's in it and asks you to confirm, then sets those numbers, saves immediately and logs it. Only people *in the file* are changed; the frozen list is set to match. Blocked while a Gamblin game runs. Run `?backup` first if you're unsure.
-- **Not in the backup:** redeem codes, seasons, the limited shop, profile options (`milo:profile:*`), slot packs, lottery tickets and running drops.
+- **Not in the backup:** redeem codes, seasons, the limited shop, profile options (`milo:profile:*`), slot packs, lottery tickets, running drops and running bonus events.
 
 In order of how often you'll need them:
 1. **Mistake with `?give`/`?set`?** `?undo`.
@@ -818,11 +857,11 @@ In order of how often you'll need them:
 
 Keep the log channel private: backup files contain member IDs and point totals.
 
-## 23. Self-assign roles with `?rolemenu`
+## 24. Self-assign roles with `?rolemenu`
 
 This works exactly like the Interested button — no database. Each role button's `custom_id` encodes the role ID directly (e.g. `self_role:123456789012345678`), so clicking it keeps working forever, even after a restart, because the ID lives in the button itself rather than in memory.
 
-`?rolemenu` is a **plain text command, not a slash command** — just like `?send` (see Section 21), it never appears in Discord's `/` picker and is deliberately left out of `/help`. It's documented here in the README only.
+`?rolemenu` is a **plain text command, not a slash command** — just like `?send` (see Section 22), it never appears in Discord's `/` picker and is deliberately left out of `/help`. It's documented here in the README only.
 
 ### How to set it up
 
@@ -846,7 +885,7 @@ This works exactly like the Interested button — no database. Each role button'
 4. The message stays there permanently. You don't need to send `?rolemenu` again after a bot restart — the buttons keep working as-is. Only send it again if you want to post a *fresh* menu (e.g. after changing `SELF_ROLES`).
 5. Anyone who isn't a Manager typing `?rolemenu` gets completely ignored — no reply, no error, no hint the command exists.
 
-## 24. The /join games (`JOIN_GAMES`) and the Interested button
+## 25. The /join games (`JOIN_GAMES`) and the Interested button
 
 `/join` used to be hard-wired to VBL and Minecraft. Now it reads the list from one env var, the same style as `SELF_ROLES`:
 
@@ -860,7 +899,7 @@ JOIN_GAMES=ROLE_ID|Name|Emoji|Call to action,ROLE_ID|Name|Emoji|Call to action
 - Up to 25 games. Example: `JOIN_GAMES=1532265584069185597|VBL|🏐|Join the lobby now!,1536962762952146944|Minecraft||Join the Server now!,123456789012345678|Valorant|🎯|Queue up!`
 - **Leave it unset and nothing changes**: you still get VBL and Minecraft with the exact same messages.
 
-Only the list changed. The ping rules are the same as before (roles and users can be pinged, never `@everyone`), the 30-second cooldown is the same, and the ✔️ Interested button works the same way. After changing `JOIN_GAMES`, redeploy so Discord's dropdown refreshes. Each role still needs "Allow anyone to @mention this role" on (Section 29).
+Only the list changed. The ping rules are the same as before (roles and users can be pinged, never `@everyone`), the 30-second cooldown is the same, and the ✔️ Interested button works the same way. After changing `JOIN_GAMES`, redeploy so Discord's dropdown refreshes. Each role still needs "Allow anyone to @mention this role" on (Section 30).
 
 ### The ✔️ Interested button
 When someone runs `/join`, the bot attaches an **✔️ Interested** button (green, Discord's "success" style) whose `custom_id` is `join_interested:<AUTHOR_USER_ID>` (well under Discord's 100-character limit). A global `on_interaction` listener reads that ID back out whenever *anyone* clicks the button — including after the bot has restarted — and mentions both the clicker and the original author. No state is ever stored outside the message itself.
@@ -869,14 +908,14 @@ When someone runs `/join`, the bot attaches an **✔️ Interested** button (gre
 
 # Part 5 · AI and lookups
 
-## 25. `/ask` in plain English (copy this into a rules/info channel if you like)
+## 26. `/ask` in plain English (copy this into a rules/info channel if you like)
 
 **Where does Milo's AI brain come from?** A free service called Groq. The key point: the server shares **one** allowance — it isn't per person. Think of it like a single prepaid phone card that everyone in the server uses.
 
 **Two things can run out:**
 
 1. **The "too many at once" limit.** If lots of people ask in the same minute, Milo says he needs a minute. Nothing is broken — wait about a minute and ask again.
-2. **The daily limit.** The card only holds so much per day (roughly 400–550 questions for the whole server). When it's empty, Milo says he's out of brainpower, and it refills later (usually the next day). Short questions use less of the card than long ones.
+2. **The daily limit.** The card only holds so much per day (roughly 400–551 questions for the whole server). When it's empty, Milo says he's out of brainpower, and it refills later (usually the next day). Short questions use less of the card than long ones.
 
 **Why the rules?**
 - **15 seconds between your own questions** so one person can't use up everyone's share.
@@ -885,7 +924,7 @@ When someone runs `/join`, the bot attaches an **✔️ Interested** button (gre
 
 **If Milo ever says "my brain's napping":** the AI service had a hiccup. Just try again in a bit.
 
-## 26. The thinking buttons (🧠 Think harder / 🔮 Second opinion)
+## 27. The thinking buttons (🧠 Think harder / 🔮 Second opinion)
 
 Under a normal `/ask` answer, optional buttons re-ask **the same question** with a smarter model. They're switched on by environment variables — **the same `GROQ_API_KEY` works for every model**, you only name the extra models.
 
@@ -907,8 +946,8 @@ A think uses roughly 2,000–3,500 tokens (hidden reasoning + the answer), again
 
 | Button | Per person / day | Whole server / day | Cooldown | Worst-case daily token use |
 |---|---|---|---|---|
-| 🧠 Think harder | 3 | 40 | 60 s | 10 people × 3 = 30 thinks ≈ 60–105K (of 200K) |
-| 🔮 Second opinion | 2 | 25 | 60 s | 10 people × 2 = 20 thinks ≈ 40–70K (of 200K) |
+| 🧠 Think harder | 3 | 40 | 60 s | 10 people × 3 = 30 thinks ≈ 60–106K (of 200K) |
+| 🔮 Second opinion | 2 | 25 | 60 s | 10 people × 2 = 20 thinks ≈ 40–71K (of 200K) |
 
 The server-wide cap is a safety net, not the normal limit: with 10 people it only matters if they all max out *and* the server grows. If it grows, raise `THINK_GLOBAL_DAILY`, but keep (cap × ~3,500) under 200,000. Only **one think runs at a time per button**, which also keeps Groq's 8,000-tokens-per-minute cap from being tripped.
 
@@ -930,7 +969,7 @@ What these rules can't stop: a person using a second Discord account. That's wha
 
 ### Making the daily limit permanent (Upstash)
 
-> The same Upstash database also stores Milo's **points** (Section 28), so setting it up once covers both.
+> The same Upstash database also stores Milo's **points** (Section 29), so setting it up once covers both.
 
 By default the counters live in Milo's memory, so **a restart or redeploy hands everyone fresh tries** (Milo logs a warning about this at startup). For a limit that actually survives restarts:
 
@@ -947,7 +986,7 @@ Upstash's free plan is far more than this needs (a button press costs a handful 
 
 > There's a **fast brain** for normal questions, and two **deeper brains** behind the 🧠 and 🔮 buttons. Each brain has its own daily allowance that the whole server shares. You get a few deeper tries per day (they come back at midnight IST), only you can press the buttons on your answer, and they stop working after 10 minutes. If Milo says he's busy or out of brainpower, nothing is lost — try again later.
 
-## 27. `/react` sources, safety, and what to do if one misbehaves
+## 28. `/react` sources, safety, and what to do if one misbehaves
 
 `/react` has four sources. For each use, Milo **picks randomly among the sources that have that reaction**; a reaction only one source offers still works (it just always uses that one).
 
@@ -973,7 +1012,7 @@ Together that's **108 reactions** and growing: Milo reads nekos.best's and Gifuk
 
 # Part 6 · Running it
 
-## 28. Where data lives, saving and redeploying
+## 29. Where data lives, saving and redeploying
 
 Everything persistent lives in **one Upstash Redis** (no second database, no SQL). New features just add keys, created on first use; nothing existing is ever altered. Almost everything is loaded into memory at startup and changed in memory first, so commands cost zero Upstash commands.
 
@@ -996,6 +1035,7 @@ Everything persistent lives in **one Upstash Redis** (no second database, no SQL
 | `milo:profile:fav` / `milo:profile:color` / `milo:profile:opts` | hash | `/customize` choices (opts = about me, hidden parts, avatar, hex colour, big number, divider, emoji, past seasons) |
 | `milo:slots:packs` | string | bonus spins bought today |
 | `milo:drops` / `milo:drop:claimed:<id>` | hash / set | a **running** Present Drop and who claimed it (both deleted when it ends) |
+| `milo:bonusevents` | hash | **running** bonus events (deleted one by one as they end) |
 | 🧠/🔮 limit counters | strings | the thinking-button daily limits |
 
 Designs themselves (the catalog) live in `bot.py` under `CATALOG`; players only own **IDs**, so editing a design updates it for every owner. The Upstash code follows Upstash's documented REST format and is tested against a simulated server, but has not been tried against a real database: after adding the variables, check the first startup log, run `?updateDB` and look for `milo:points:*` keys in Upstash's Data Browser.
@@ -1042,7 +1082,7 @@ Measured by running the actual save and limit code through simulated days. Upsta
 
 A successful 🧠/🔮 press costs about 4.4 commands. Each active member costs roughly 16 commands a day, so the free plan only runs out at around **1,000 daily-active members**. Render usage is unaffected: the save is a tiny background task in the same process, so it uses no extra instance hours.
 
-**Added later (measured the same way, 10 members):** `/daily`, `/pay`, the saved 777 counter, Gamblin stats and the schedule add roughly **60–100 commands a day** on top of the table above (a quiet day measured 77 in total, a busy Gamblin day 222, including 16 for the two startup loads). Everything together stays under about **4%** of the free plan.
+**Added later (measured the same way, 10 members):** `/daily`, `/pay`, the saved 777 counter, Gamblin stats and the schedule add roughly **60–101 commands a day** on top of the table above (a quiet day measured 77 in total, a busy Gamblin day 222, including 16 for the two startup loads). Everything together stays under about **4%** of the free plan.
 
 ### What can still go wrong (honestly)
 
@@ -1054,7 +1094,7 @@ A successful 🧠/🔮 press costs about 4.4 commands. Each active member costs 
 - **Alt accounts** can't be stopped — each account gets its own daily spins. The daily cap bounds it.
 - **Not tried against a real Upstash database** when written — the commands follow Upstash's documented REST format and were tested against a simulated server. After adding the variables, check the first startup log, run `?updateDB`, and look for `milo:points:*` keys in Upstash's Data Browser.
 
-## 29. Troubleshooting
+## 30. Troubleshooting
 
 ### A `/join` role isn't notifying anyone
 
@@ -1082,7 +1122,7 @@ temporarily due to exceeding global rate limits.
 
 **What can't be fixed in code:** the block itself. It usually clears within minutes to an hour. If it keeps happening, the real fix is a host whose IP address isn't shared with lots of other bots (for example a small always-free cloud VM, a home server or Raspberry Pi). Moving hosts is a bigger job; ask me and I'll help.
 
-## 30. Testing
+## 31. Testing
 
 ### Automated tests
 ```bash
@@ -1165,18 +1205,19 @@ The suite (`tests/test_milo.py`) covers the economy, the shop and catalog, Inspe
 - [ ] `/daily`, then check the private "still on today's list" message appears once.
 - [ ] `?presentdrop 10 2 christmas Hello!`: several people claim once each; after 2 minutes the button is disabled and the totals show; `?presentdrop list` is then empty. Redeploy mid-drop and confirm it still closes on time.
 - [ ] A Gamblin bet panel shows 5 / 10 / 20 / 30 / 40 / 50 / 70 / 100 (no percentages).
+- [ ] `?bonus start "Test" daily +20 slots +5 lottery +200 hours 1`: `/daily` pays 20 more (footer says so), `/slots` shows 5 more free spins, `/lottery` shows the bonus line; `?bonus list` shows it; `?bonus stop` ends it and the announcement is edited to "ended".
 
-## 31. Limitations and assumptions
+## 32. Limitations and assumptions
 
 - Discord only renders `[text](url)` markdown as a clickable link **inside embeds**, not in plain message content, so `/aboutme` sends a small embed to make "AAPoke" clickable.
 - `/poll` supports up to 5 options because Discord slash commands need fixed, named parameters rather than an open-ended list — `option3`–`option5` are optional.
-- `?send` accepts either `MANAGER_ROLE_ID` or `MILO_ROLE_ID`; `?rolemenu` accepts only `MANAGER_ROLE_ID`. `MILO_ROLE_ID` members get exactly six commands (Section 21).
+- `?send` accepts either `MANAGER_ROLE_ID` or `MILO_ROLE_ID`; `?rolemenu` accepts only `MANAGER_ROLE_ID`. `MILO_ROLE_ID` members get exactly six commands (Section 22).
 - `?rolemenu` can offer at most 25 roles (Discord's hard limit on buttons in one message); if `SELF_ROLES` has more, the extras are dropped with a log warning.
 - `?send` requires at least one of `MANAGER_ROLE_ID` / `MILO_ROLE_ID` to be set, plus the Message Content intent to be enabled — without those, it silently does nothing.
 - Clicking your own **Interested** button is blocked with a friendly ephemeral message — remove that check in `bot.py` if you'd rather allow it.
 - Custom `/join` messages are capped at 300 characters; Discord's own per-message limit is 2000.
 - `/catfact`, `/meow`, `/quote`, `/weather`, `/yesno`, and `/react` all call free, keyless public APIs (catfact.ninja, cataas.com, zenquotes.io, Open-Meteo, yesno.wtf, and for `/react`: otakugifs.xyz, nekos.best, gifukai.com, purrbot.site). None of them need an API key or env var, but they're third-party services outside your control — if one is briefly down, slow, or rate-limits you, the command replies with a friendly fallback message instead of crashing (and the reaction commands still post as plain text without the gif).
-- **How `/ask`'s rate limit works.** `/ask` uses `openai/gpt-oss-20b` on Groq's free tier, which allows **30 requests/minute, 1,000 requests/day, 8,000 tokens/minute, and 200,000 tokens/day** — and you're held to whichever limit you hit *first*. These belong to your **Groq account, not to individual Discord users**: everyone on the server shares one pool. A "token" is roughly a small piece of a word, and every question spends some on Milo's personality prompt (~170), your question, the model's brief hidden "thinking", and the answer — roughly 350–550 in total. That means the **token limits bite long before the request limits do**: expect about **400–550 questions a day** (not 1,000) and about **10–15 a minute** across the whole server. (These are estimates, not guarantees.) When a limit is hit, Groq replies 429 and `/ask` answers with a friendly in-character message instead of crashing, telling a per-minute limit ("give me a minute") apart from a daily one ("I've used up my brainpower for today"). To protect the shared pool, `/ask` also has a 15-second per-person cooldown (a failed question doesn't count against it) and can be restricted to specific channels with `ASK_CHANNEL_IDS`. Groq's free-tier numbers change over time — see console.groq.com/docs/rate-limits.
+- **How `/ask`'s rate limit works.** `/ask` uses `openai/gpt-oss-20b` on Groq's free tier, which allows **30 requests/minute, 1,000 requests/day, 8,000 tokens/minute, and 200,000 tokens/day** — and you're held to whichever limit you hit *first*. These belong to your **Groq account, not to individual Discord users**: everyone on the server shares one pool. A "token" is roughly a small piece of a word, and every question spends some on Milo's personality prompt (~170), your question, the model's brief hidden "thinking", and the answer — roughly 350–551 in total. That means the **token limits bite long before the request limits do**: expect about **400–551 questions a day** (not 1,000) and about **10–15 a minute** across the whole server. (These are estimates, not guarantees.) When a limit is hit, Groq replies 429 and `/ask` answers with a friendly in-character message instead of crashing, telling a per-minute limit ("give me a minute") apart from a daily one ("I've used up my brainpower for today"). To protect the shared pool, `/ask` also has a 15-second per-person cooldown (a failed question doesn't count against it) and can be restricted to specific channels with `ASK_CHANNEL_IDS`. Groq's free-tier numbers change over time — see console.groq.com/docs/rate-limits.
 - **Why `/ask` uses `GROQ_MODEL` instead of a hard-coded name.** The first version of `/ask` used `llama-3.1-8b-instant`, which Groq shut down for regular accounts on August 16, 2026 (its model page now lists it as Enterprise-only) — every request then failed with a 404. The model name is now an overridable env var (default `openai/gpt-oss-20b`) so the next retirement is a one-line change in Render, not a code fix. `gpt-oss` models are *reasoning* models whose hidden thinking tokens count against the response budget, so `/ask` requests low reasoning effort and a 500-token budget; if the budget ever runs out, Groq returns an empty answer, which `/ask` detects and logs (`finish_reason=length`) rather than posting a blank embed.
 - `/ask` caps each question at 300 characters and each answer at roughly 300 tokens (and hard-truncates anything over 1000 characters) so one reply can never exceed Discord's embed field limits. It has no memory — every question is answered independently, with no conversation history carried over.
 - `/catbreed` is the one exception that **does** need a key: TheCatAPI started requiring `x-api-key` on its breeds endpoint in late September 2026 (previously it worked unauthenticated). A free account at thecatapi.com/signup gives you one. If TheCatAPI changes its policy again in the future, this is the place in `bot.py` to look (`CAT_API_KEY` and the `catbreed_slash` function).
