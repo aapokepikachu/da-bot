@@ -130,6 +130,7 @@ CAT_API_KEY = os.getenv("CAT_API_KEY", "").strip()
 GROQ_API_KEY = os.getenv("GROQ_API_KEY", "").strip()
 # When this process started, for the uptime line in /ping.
 START_TIME = time.time()
+BOT_VERSION = "v15"                                  # shown by ?status; bump it when you deliver a new zip
 
 # Optional: channels where /ask is allowed, as comma-separated channel IDs
 # (e.g. ASK_CHANNEL_IDS=111111111111111111,222222222222222222). Lets you keep
@@ -3007,6 +3008,12 @@ class PointsManager:
         if payout:
             self.earned[uid] = self.earned.get(uid, 0) + payout
             self._p_earn[uid] = self._p_earn.get(uid, 0) + payout
+            EXTRAS.econ_add("in", "slots", payout)
+        if paid and cost:
+            EXTRAS.econ_add("out", "slots", cost)
+        EXTRAS.quest_progress(uid, "spin")
+        if payout:
+            EXTRAS.quest_progress(uid, "spin_win")
         # the 200-spin guarantee counter: +1 per spin, back to 0 on any 777
         if hit_777:
             self.jp_wins[key] = self.jp_wins.get(key, 0) + 1
@@ -3029,11 +3036,16 @@ class PointsManager:
         self._p_daily[uid] = value
         self.add_balance(uid, reward)
         self.add_earned(uid, reward)
+        extra = min(reward, EXTRAS.event_bonus("daily"))                 # the part of the reward a bonus event added
+        EXTRAS.econ_add("in", "daily", reward - extra)
+        EXTRAS.econ_add("in", "bonus", extra)
+        EXTRAS.quest_progress(uid, "daily")
 
     def insure_daily(self, uid: int, day: str, streak: int, reward: int, fee: int) -> None:
         """Streak insurance accepted: take the fee and claim today at the restored streak, in one step
         (no awaits), so it can't be repeated or half-applied."""
         self.add_balance(uid, -fee)
+        EXTRAS.econ_add("out", "insurance", fee)
         self.claim_daily(uid, day, streak, reward)
 
     def add_balance(self, uid: int, delta: int) -> None:
@@ -3049,6 +3061,8 @@ class PointsManager:
         before_s, before_r = self.points(sender), self.points(recipient)
         self.add_balance(sender, -(amount + fee))          # the fee is burned: nobody receives it
         self.add_balance(recipient, amount)
+        EXTRAS.econ_add("out", "fees", fee)
+        EXTRAS.quest_progress(sender, "pay")
         self.sent[(day, sender)] = self.sent.get((day, sender), 0) + amount
         self._p_sent[(day, sender)] = self._p_sent.get((day, sender), 0) + amount
         return {"sent": amount, "received": self.points(recipient) - before_r, "burned": fee,
@@ -3083,6 +3097,8 @@ class PointsManager:
     def buy_ticket(self, uid: int, day: str, picks: tuple, cost: int, cut: int) -> None:
         """Take the cost, record the ticket (saved), and feed the jackpot."""
         self.add_balance(uid, -cost)
+        EXTRAS.econ_add("out", "lottery", cost)
+        EXTRAS.quest_progress(uid, "ticket")
         mine = self.tickets.setdefault(day, {}).setdefault(uid, {})
         n = max(mine, default=-1) + 1
         mine[n] = tuple(picks)
@@ -3095,6 +3111,31 @@ class PointsManager:
         if last is not None:
             self.lottery["last"] = last
         self._mark_lottery()
+
+    def lottery_backup(self) -> dict:
+        """The lottery pot state and every ticket still waiting for a draw (for ?backup)."""
+        return {"state": json.loads(json.dumps(self.lottery)),
+                "tickets": {day: {str(u): {str(n): list(p) for n, p in t.items()} for u, t in users.items() if t} for day, users in self.tickets.items()}}
+
+    def lottery_restore(self, data: dict) -> dict[str, int]:
+        """Put the pot state back and add/overwrite the tickets in the file (tickets not in the file are kept). Saved as normal changes."""
+        counts = {"lottery tickets": 0}
+        state = data.get("state")
+        if isinstance(state, dict):
+            self.lottery["carry"] = max(0, int(state.get("carry", 0)))
+            self.lottery["drawn"] = str(state.get("drawn", ""))
+            if isinstance(state.get("last"), dict):
+                self.lottery["last"] = state["last"]
+            self._mark_lottery()
+        for day, users in (data.get("tickets") or {}).items():
+            for uid_s, mine in users.items():
+                for n_s, picks in mine.items():
+                    uid, n = int(uid_s), int(n_s)
+                    if self.tickets.get(day, {}).get(uid, {}).get(n) != tuple(picks):
+                        self.tickets.setdefault(day, {}).setdefault(uid, {})[n] = tuple(picks)
+                        self._p_tickets[(day, uid, n)] = ",".join(str(x) for x in picks)
+                        counts["lottery tickets"] += 1
+        return counts
 
     # ---- shop (cosmetic designs) ----------------------------------------------
     def shop_state(self, uid: int) -> dict:
@@ -3111,6 +3152,7 @@ class PointsManager:
     def buy_item(self, uid: int, item_id: str, price: int) -> None:
         """Take the price, add the item, and equip it. Saved with the normal autosave."""
         self.add_balance(uid, -price)
+        EXTRAS.econ_add("out", "shop", price)
         self.grant_item(uid, item_id, equip=True)
 
     def grant_item(self, uid: int, item_id: str, equip: bool = False) -> None:
@@ -3257,10 +3299,12 @@ class PointsManager:
     def adjust_balance(self, uid: int, delta: int) -> None:
         """Manager change (?give / ?set / ?undo): balance only, never 'earned'."""
         self.add_balance(uid, delta)
+        EXTRAS.econ_add("in" if delta > 0 else "out", "manager", abs(delta))
 
     def apply_gamble(self, uid: int, delta: int) -> None:
         """Gamblin result: moves the balance only (the leaderboard credit comes when the game ends)."""
         self.add_balance(uid, delta)
+        EXTRAS.econ_add("in" if delta > 0 else "out", "gamblin", abs(delta))
 
     # ---- leaderboard ----------------------------------------------------------
     def qualified(self) -> list[tuple[int, int]]:
@@ -3721,6 +3765,7 @@ def _buy_pack(uid: int, day: str) -> None:
     """Charge for a pack and bank its spins. Instant memory work (no awaits) -- the caller checks _pack_buy_error first."""
     bought = _packs_bought(uid, day)
     POINTS.add_balance(uid, -SLOTS_PACK_COST)
+    EXTRAS.econ_add("out", "packs", SLOTS_PACK_COST)
     EXTRAS.set_bought(uid, day, bought + SLOTS_PACK_SPINS)
 
 
@@ -4678,6 +4723,7 @@ async def help_slash(interaction: discord.Interaction):
             "`/points` — your balance, rank and spins left · `/inspect user:<member>` — a profile card (yours by default) · `/customize` — shape your profile card · `/inventory` — equip your designs, cards and tags\n"
             f"`/daily` — claim free {PTS_NAME} every day; a streak makes it bigger (+{DAILY_WEEK_BONUS} bonus every 7th day!)"
             + (f" Missed a day? Streak insurance can restore it for {STREAK_INSURANCE_PERCENT}% of your balance (you always see the fee first).\n" if STREAK_INSURANCE_PERCENT else "\n")
+            + "`/quest` — daily and weekly quests with rewards\n"
             + "`/redeem code:<code>` — redeem a code for a reward (once per person)\n"
             f"`/pay @user amount` — send {PTS_NAME} to a friend (up to {pamt(PAY_DAILY_CAP)} a day"
             + (f", {PAY_FEE_PERCENT}% fee" if PAY_FEE_PERCENT else "") + ")\n"
@@ -5037,6 +5083,10 @@ class GamblinSession:
                 POINTS.add_earned(p.uid, p.net)
             if p.played:
                 POINTS.record_session(p.uid, self.NAME, p.net, p.best_win, p.wagered)
+                kind = next((k for k, (_e, label, _c) in GAMBLIN_GAMES.items() if label == self.NAME), None)
+                EXTRAS.quest_progress(p.uid, "gamblin", kind=kind)
+                if p.net > 0:
+                    EXTRAS.quest_progress(p.uid, "gamblin_win")
 
     def __init__(self, channel, started_by: int) -> None:
         self.channel = channel
@@ -5618,15 +5668,72 @@ def _bj_fmt(cards, hide_second: bool = False) -> str:
 
 
 @dataclass
-class BJPlayer(GPlayer):
-    bet: int = 0                    # total staked this round (doubles if they double down)
-    cards: list = field(default_factory=list)
+class BJHand:
+    cards: list
+    bet: int
     status: str = ""                # "" = still playing; "stand" / "bust" / "bj"
     doubled: bool = False
+    split: bool = False             # this hand came from a split (a two-card 21 on it is NOT a blackjack)
+
+
+@dataclass
+class BJPlayer(GPlayer):
+    bet: int = 0                    # the opening bet this round (0 = didn't bet). Each hand keeps its own bet in BJHand.
+    hands: list = field(default_factory=list)   # one hand, or two after a split
 
     def reset_round(self) -> None:
         super().reset_round()
-        self.bet, self.cards, self.status, self.doubled = 0, [], "", False
+        self.bet, self.hands = 0, []
+
+    @property
+    def done(self) -> bool:
+        return bool(self.hands) and all(h.status for h in self.hands)
+
+    @property
+    def active(self) -> "BJHand | None":
+        """The hand being played now: the first one that isn't finished (hand 1, then hand 2 after a split)."""
+        return next((h for h in self.hands if not h.status), None)
+
+
+def _bj_value(rank: str) -> int:
+    return 11 if rank == "A" else 10 if rank in _BJ_FACE or rank == "10" else int(rank)
+
+
+def _bj_can_split(p: "BJPlayer", avail: int) -> bool:
+    """A pair (two cards of the same value, so K-Q counts), only once per round, and you must be able to cover a second bet."""
+    h = p.active
+    return (h is not None and len(p.hands) == 1 and len(h.cards) == 2
+            and _bj_value(h.cards[0][0]) == _bj_value(h.cards[1][0]) and avail >= h.bet)
+
+
+def _bj_do_split(p: "BJPlayer", shoe: list) -> bool:
+    """Split the pair into two hands, each with the original bet and one new card. Returns True if they were aces
+    (split aces get one card each and then stand, as at a real table). A 21 after a split is just 21, not a blackjack."""
+    h = p.hands[0]
+    first, second = h.cards
+    h.cards, h.split = [first, shoe.pop()], True
+    p.hands.append(BJHand([second, shoe.pop()], h.bet, split=True))
+    p.pending += h.bet
+    aces = first[0] == "A"
+    for hand in p.hands:
+        if aces or _bj_total(hand.cards) == 21:
+            hand.status = "stand"
+    return aces
+
+
+def _bj_payout(h: BJHand, dealer_total: int, dealer_bj: bool) -> int:
+    """What one hand gets back (its stake included). Blackjack pays 3:2, a win 1:1, a push returns the stake."""
+    bet = h.bet
+    if h.status == "bust":
+        return 0
+    if h.status == "bj" and not dealer_bj:
+        return bet + bet * 3 // 2
+    if dealer_bj:
+        return bet if h.status == "bj" else 0
+    total = _bj_total(h.cards)
+    if dealer_total > 21 or total > dealer_total:
+        return bet * 2
+    return bet if total == dealer_total else 0
 
 
 class BlackjackSession(GamblinSession):
@@ -5655,7 +5762,7 @@ class BlackjackSession(GamblinSession):
                 "**[ `A♠` | `K♥` ]**\n"
                 f"Press **Join** to play with your {PTS_NAME}. Starts <t:{end_ts}:R>.\n\n"
                 f"• {GAMBLIN_BJ_ROUNDS} rounds vs the dealer · bets {GAMBLIN_MIN_BET}–{pfmt(GAMBLIN_MAX_BET)}\n"
-                "• **Hit / Stand / Double** — blackjack pays **3:2**, dealer stands on 17\n"
+                "• **Hit / Stand / Double / Split** — blackjack pays **3:2**, dealer stands on 17\n"
                 "• Your winnings count towards the **leaderboard**\n"
                 "• Everything is buttons — no typing needed\n"
                 "• `/slots` and `/ask` are paused until it's over"
@@ -5664,10 +5771,10 @@ class BlackjackSession(GamblinSession):
         )
 
     # ---- drawing the table ----------------------------------------------------
-    def _badge(self, p: BJPlayer) -> str:
-        return {"": "🤔 thinking…", "stand": "✋ stand", "bust": "💥 bust", "bj": "🂡 BLACKJACK"}[p.status]
+    def _badge(self, h: BJHand) -> str:
+        return {"": "🤔 thinking…", "stand": "✋ stand", "bust": "💥 bust", "bj": "🂡 BLACKJACK"}[h.status]
 
-    def _table_embed(self, status: str, *, reveal: bool = False, results: dict | None = None) -> discord.Embed:
+    def _table_embed(self, status: str, *, reveal: bool = False, results: "dict[int, list[str]] | None" = None) -> discord.Embed:
         e = discord.Embed(
             title=f"🃏 Blackjack — Round {self.round}/{GAMBLIN_BJ_ROUNDS}", color=discord.Color.dark_green()
         )
@@ -5679,13 +5786,22 @@ class BlackjackSession(GamblinSession):
                 lines.append(f"🎩 **Dealer:** {_bj_fmt(self.dealer, hide_second=True)}")
             lines.append("")
         for p in self.players.values():
-            if not p.bet:
+            if not p.bet or not p.hands:
                 continue
-            tag = " ⏫" if p.doubled else ""
-            line = f"<@{p.uid}> {_bj_fmt(p.cards)} = **{_bj_total(p.cards)}** · bet {p.bet:,}{tag} · {self._badge(p)}"
-            if results and p.uid in results:
-                line += f"  →  {results[p.uid]}"
-            lines.append(line)
+            res = (results or {}).get(p.uid, [])
+            if len(p.hands) == 1:
+                h = p.hands[0]
+                line = f"<@{p.uid}> {_bj_fmt(h.cards)} = **{_bj_total(h.cards)}** · bet {h.bet:,}{' ⏫' if h.doubled else ''} · {self._badge(h)}"
+                if res:
+                    line += f"  →  {res[0]}"
+                lines.append(line)
+            else:                                                     # split: one line per hand
+                lines.append(f"<@{p.uid}> ✂️ **split**")
+                for i, h in enumerate(p.hands):
+                    line = f"　↳ **Hand {i + 1}:** {_bj_fmt(h.cards)} = **{_bj_total(h.cards)}** · bet {h.bet:,}{' ⏫' if h.doubled else ''} · {self._badge(h)}"
+                    if i < len(res):
+                        line += f"  →  {res[i]}"
+                    lines.append(line)
         e.description = "\n".join(lines)[:4000]
         e.set_footer(text=f"{len(self.players)} players · bets {GAMBLIN_MIN_BET}–{pamt(GAMBLIN_MAX_BET)} · blackjack pays 3:2")
         return e
@@ -5732,34 +5848,36 @@ class BlackjackSession(GamblinSession):
         # deal
         self.bj = "deal"
         for p in bettors:
-            p.cards = [self.shoe.pop(), self.shoe.pop()]
-            if _bj_is_natural(p.cards):
-                p.status = "bj"
+            hand = BJHand([self.shoe.pop(), self.shoe.pop()], p.bet)
+            if _bj_is_natural(hand.cards):
+                hand.status = "bj"
+            p.hands = [hand]
         self.dealer = [self.shoe.pop(), self.shoe.pop()]
         dealer_bj = _bj_is_natural(self.dealer)
 
         # player turns
-        if not dealer_bj and any(not p.status for p in bettors):
+        if not dealer_bj and any(not p.done for p in bettors):
             self.bj = "play"
             self.deadline = time.time() + GAMBLIN_BJ_TURN_SECONDS
             play_view = _gview(_gb("🃏 My hand", "bj:hand", "blue"))
-            status = f"🃏 **Your move!** Tap **My hand** to Hit / Stand / Double. Auto-stand <t:{int(self.deadline)}:R>"
+            status = f"🃏 **Your move!** Tap **My hand** to Hit / Stand / Double / Split. Auto-stand <t:{int(self.deadline)}:R>"
             await self._edit(self.msg, embed=self._table_embed(status), view=play_view)
             last = time.time()
-            while time.time() < self.deadline and any(not p.status for p in bettors):
+            while time.time() < self.deadline and any(not p.done for p in bettors):
                 await asyncio.sleep(0.5)
                 if self.dirty and time.time() - last >= 3:
                     self.dirty, last = False, time.time()
                     await self._edit(self.msg, embed=self._table_embed(status), view=play_view)
         self.bj = "dealer"                           # sync: no more actions
         for p in bettors:
-            if not p.status:
-                p.status = "stand"
+            for h in p.hands:
+                if not h.status:
+                    h.status = "stand"
 
         # dealer
         await self._edit(self.msg, embed=self._table_embed("🎩 **Dealer reveals…**", reveal=True), view=None)
         await asyncio.sleep(1.5)
-        if not dealer_bj and any(p.status == "stand" for p in bettors):
+        if not dealer_bj and any(h.status == "stand" for p in bettors for h in p.hands):
             while _bj_total(self.dealer) < 17:
                 self.dealer.append(self.shoe.pop())
                 await self._edit(self.msg, embed=self._table_embed("🎩 **Dealer draws…**", reveal=True), view=None)
@@ -5767,23 +5885,12 @@ class BlackjackSession(GamblinSession):
 
         # settle
         dt = _bj_total(self.dealer)
-        results: dict[int, str] = {}
+        results: dict[int, list[str]] = {}
         for p in bettors:
-            pt, bet = _bj_total(p.cards), p.bet
-            if p.status == "bust":
-                payout = 0
-            elif p.status == "bj" and not dealer_bj:
-                payout = bet + bet * 3 // 2
-            elif dealer_bj:
-                payout = bet if p.status == "bj" else 0
-            elif dt > 21 or pt > dt:
-                payout = bet * 2
-            elif pt == dt:
-                payout = bet
-            else:
-                payout = 0
-            profit = self._settle(p, bet, payout)
-            results[p.uid] = f"✅ **+{profit:,}**" if profit > 0 else ("🤝 push" if profit == 0 else f"❌ **{profit:,}**")
+            results[p.uid] = []
+            for h in p.hands:
+                profit = self._settle(p, h.bet, _bj_payout(h, dt, dealer_bj))
+                results[p.uid].append(f"✅ **+{profit:,}**" if profit > 0 else ("🤝 push" if profit == 0 else f"❌ **{profit:,}**"))
         self.bj = "done"
         verdict = "🂡 **Dealer has blackjack!**" if dealer_bj else (f"🎩 Dealer busts with {dt}!" if dt > 21 else f"🎩 Dealer stands on {dt}.")
         await self._edit(self.msg, embed=self._table_embed(f"{verdict}\n**Round over!**", reveal=True, results=results), view=None)
@@ -5838,21 +5945,27 @@ def _bj_bet_error(g: "BlackjackSession", p: BJPlayer) -> str | None:
 
 
 async def _bj_hand_panel(interaction, g: "BlackjackSession", p: BJPlayer, note: str = "") -> None:
-    total = _bj_total(p.cards)
     lines = []
     if note:
         lines += [note, ""]
     lines.append(f"🎩 Dealer shows: {_bj_fmt(g.dealer, hide_second=True)}" if g.bj == "play" else f"🎩 Dealer: {_bj_fmt(g.dealer)}")
-    lines.append(f"🃏 Your hand: {_bj_fmt(p.cards)} = **{total}**")
-    lines.append(f"💰 Bet: {p.bet:,}" + (" (doubled)" if p.doubled else ""))
+    now = p.active
+    for i, h in enumerate(p.hands):
+        name = f"Hand {i + 1}" if len(p.hands) > 1 else "Your hand"
+        arrow = "▶ " if h is now and len(p.hands) > 1 else ""
+        state = {"": "", "stand": " · ✋ stand", "bust": " · 💥 bust", "bj": " · 🂡 BLACKJACK"}[h.status]
+        lines.append(f"{arrow}🃏 {name}: {_bj_fmt(h.cards)} = **{_bj_total(h.cards)}** · 💰 {h.bet:,}{' (doubled)' if h.doubled else ''}{state}")
     view = None
-    if p.status == "":
+    if now is not None:
         buttons = [_gb("🃏 Hit", "bj:hit", "green"), _gb("✋ Stand", "bj:stand", "grey")]
-        if len(p.cards) == 2 and not p.doubled and _g_avail(p) >= p.bet:
-            buttons.append(_gb(f"⏫ Double ({p.bet})", "bj:dbl", "red"))
+        if len(now.cards) == 2 and not now.doubled and _g_avail(p) >= now.bet:
+            buttons.append(_gb(f"⏫ Double ({now.bet})", "bj:dbl", "red"))
+        if _bj_can_split(p, _g_avail(p)):
+            buttons.append(_gb(f"✂️ Split ({now.bet})", "bj:split", "blue"))
         view = _gview(*buttons)
     else:
-        lines.append({"stand": "✋ You're standing — wait for the dealer.", "bust": "💥 Bust!", "bj": "🂡 Blackjack! Waiting for the dealer."}[p.status])
+        lines.append("🂡 Blackjack! Waiting for the dealer." if all(h.status == "bj" for h in p.hands) else
+                     "💥 Bust!" if all(h.status == "bust" for h in p.hands) else "✋ You're done — wait for the dealer.")
     await _gpanel(interaction, "\n".join(lines), view)
 
 
@@ -5990,38 +6103,47 @@ async def handle_bj_click(interaction: discord.Interaction, custom_id: str) -> N
         await _bj_hand_panel(interaction, g, p)
         return
 
-    if action in ("hit", "stand", "dbl"):
-        if g.bj != "play" or not p.bet or p.status:
+    if action in ("hit", "stand", "dbl", "split"):
+        h = p.active
+        if g.bj != "play" or not p.bet or h is None:
             await say("⏳ That hand is already finished.")
             return
+        which = f"Hand {p.hands.index(h) + 1}: " if len(p.hands) > 1 else ""
         note = ""
         if action == "stand":
-            p.status = "stand"
-            note = "✋ You stand."
+            h.status = "stand"
+            note = f"{which}✋ You stand."
         elif action == "hit":
-            p.cards.append(g.shoe.pop())
-            total = _bj_total(p.cards)
+            h.cards.append(g.shoe.pop())
+            total = _bj_total(h.cards)
             if total > 21:
-                p.status, note = "bust", f"💥 You drew {_bj_fmt(p.cards[-1:])} — bust!"
+                h.status, note = "bust", f"{which}💥 You drew {_bj_fmt(h.cards[-1:])} — bust!"
             elif total == 21:
-                p.status, note = "stand", "🎯 21! You stand automatically."
+                h.status, note = "stand", f"{which}🎯 21! You stand automatically."
             else:
-                note = f"You drew {_bj_fmt(p.cards[-1:])}."
+                note = f"{which}You drew {_bj_fmt(h.cards[-1:])}."
+        elif action == "split":
+            if not _bj_can_split(p, _g_avail(p)):
+                await say("✂️ You can only split a pair on your first two cards, once, and you need a second bet's worth of "
+                          f"{PTS_NAME} free ({h.bet:,}).")
+                return
+            aces = _bj_do_split(p, g.shoe)
+            note = ("✂️ Split aces! One card each, then you stand." if aces else "✂️ Split! Each hand got a new card — play Hand 1 first.")
         else:  # double down
-            if len(p.cards) != 2 or p.doubled:
-                await say("⏫ You can only double on your first two cards.")
+            if len(h.cards) != 2 or h.doubled:
+                await say("⏫ You can only double on a hand's first two cards.")
                 return
-            if _g_avail(p) < p.bet:
-                await say(f"⏫ You need {p.bet:,} more free {PTS_NAME} to double.")
+            if _g_avail(p) < h.bet:
+                await say(f"⏫ You need {h.bet:,} more free {PTS_NAME} to double.")
                 return
-            extra = p.bet
+            extra = h.bet
             p.pending += extra
-            p.bet += extra
-            p.doubled = True
-            p.cards.append(g.shoe.pop())
-            total = _bj_total(p.cards)
-            p.status = "bust" if total > 21 else "stand"
-            note = f"⏫ Doubled! You drew {_bj_fmt(p.cards[-1:])}" + (" — bust!" if total > 21 else ".")
+            h.bet += extra
+            h.doubled = True
+            h.cards.append(g.shoe.pop())
+            total = _bj_total(h.cards)
+            h.status = "bust" if total > 21 else "stand"
+            note = f"{which}⏫ Doubled! You drew {_bj_fmt(h.cards[-1:])}" + (" — bust!" if total > 21 else ".")
         g.dirty = True
         await _bj_hand_panel(interaction, g, p, note)
         return
@@ -7717,7 +7839,7 @@ _CHORES_SEEN: dict[str, set] = {}          # day -> {(user id, trigger)}: each n
 
 
 def _chores_text(uid: int, just_did: str) -> str | None:
-    """What this person still hasn't done today, leaving out the thing they just did. None if there is nothing left."""
+    """What this person still hasn't done today, leaving out the thing they just did. The /quest line is always there."""
     day = _day_info()[0]
     todo = []
     if just_did != "daily" and POINTS.daily_state(uid)[0] < day:
@@ -7728,8 +7850,7 @@ def _chores_text(uid: int, just_did: str) -> str | None:
             todo.append(f"`/slots` — **{left}** free spin{'s' if left != 1 else ''} left")
     if just_did != "lottery" and POINTS.ticket_count(uid, day) == 0:
         todo.append("`/lottery` — you have no ticket for tonight's draw")
-    if not todo:
-        return None
+    todo.append("`/quest` — check your daily and weekly quests and complete them for rewards")
     head = {"daily": "✅ Daily claimed!", "slots": "🎰 Nice spin!", "lottery": "🎟️ Ticket bought, good luck!"}.get(just_did, "🐾")
     return f"{head} Still on today's list:\n" + "\n".join(f"• {t}" for t in todo)
 
@@ -8024,7 +8145,7 @@ async def gamblinstats_slash(interaction: discord.Interaction, user: discord.Mem
 # 💾 Backup / restore, 📢 announce, 🗓️ scheduled Gamblin
 # ---------------------------------------------------------------------------
 def _backup_file(title_day: str | None = None) -> discord.File:
-    blob = json.dumps(POINTS.backup_data(), separators=(",", ":")).encode()
+    blob = json.dumps(_full_backup(), separators=(",", ":")).encode()
     return discord.File(io.BytesIO(blob), filename=f"milo-backup-{title_day or _day_info()[0]}.json")
 
 
@@ -8042,6 +8163,135 @@ async def post_backup(title: str) -> bool:
 
 _UID_RE = re.compile(r"^\d{1,20}$")
 _DAILY_VAL_RE = re.compile(r"^\d{4}-\d{2}-\d{2}:\d{1,5}$")
+
+
+def _clean_bonus_event(raw) -> dict | None:
+    try:
+        d = json.loads(raw) if isinstance(raw, str) else raw
+        b = {k: int(v) for k, v in d["b"].items() if k in BONUS_KINDS and int(v) > 0}
+        if not b:
+            return None
+        return {"n": str(d.get("n") or "Bonus event")[:40], "b": b, "end": int(d.get("end") or 0), "g": int(d.get("g") or 0),
+                "ch": int(d.get("ch") or 0), "msg": int(d.get("msg") or 0), "by": int(d.get("by") or 0)}
+    except (KeyError, TypeError, ValueError, AttributeError):
+        return None
+
+
+def _clean_drop(raw) -> dict | None:
+    try:
+        d = json.loads(raw) if isinstance(raw, str) else raw
+        claimed = [int(x) for x in d.get("claimed", []) if str(x).isdigit()][:50_000]
+        return {"g": int(d["g"]), "ch": int(d["ch"]), "msg": int(d["msg"]), "amt": int(d["amt"]), "end": int(d["end"]),
+                "theme": str(d.get("theme") or "gift")[:20], "text": str(d.get("text") or "")[:300], "by": int(d.get("by") or 0), "claimed": claimed}
+    except (KeyError, TypeError, ValueError, AttributeError):
+        return None
+
+
+_DAY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_CODE_RE = re.compile(r"^[A-Za-z0-9_\-]{1,40}$")
+
+
+def _validate_extras(raw) -> dict:
+    """Check the extras of a backup (codes, seasons, profile options, quests, drops ...). A wrongly shaped block raises ValueError;
+    a single bad entry inside a good block is skipped."""
+    if not isinstance(raw, dict):
+        raise ValueError("'extras' is malformed")
+
+    def block(name: str, kind=dict, limit: int = 50_000):
+        b = raw.get(name)
+        if b is None:
+            return None
+        if not isinstance(b, kind) or len(b) > limit:
+            raise ValueError(f"'extras.{name}' is malformed or too large")
+        return b
+
+    out: dict = {}
+    if (b := block("codes", limit=1_000)) is not None:
+        out["codes"] = {str(c): e for c, v in b.items() if _CODE_RE.match(str(c)) and (e := ExtraData._clean_code(v))}
+    if (b := block("used", limit=1_000)) is not None:
+        out["used"] = {str(c): sorted({int(x) for x in u if str(x).isdigit()}) for c, u in b.items() if _CODE_RE.match(str(c)) and isinstance(u, list) and len(u) <= 50_000}
+    if (b := block("limited", limit=500)) is not None:
+        out["limited"] = {str(i): e for i, v in b.items() if str(i) in CATALOG and (e := ExtraData._clean_limited(v))}
+    if (b := block("daily_games")) is not None:
+        games = [g for g in b.get("games", []) if isinstance(g, dict) and g.get("kind") in GAMBLIN_GAMES and isinstance(g.get("ts"), int)][:20]
+        out["daily_games"] = {"day": str(b.get("day", ""))[:10], "games": games, "created": int(b.get("created") or 0)} if _DAY_RE.match(str(b.get("day", ""))) else {}
+    if (b := block("season")) is not None:
+        base = b.get("baseline")
+        if not isinstance(base, dict) or len(base) > 50_000:
+            raise ValueError("'extras.season' is malformed")
+        out["season"] = {"name": str(b.get("name", ""))[:40], "num": str(b.get("num") or SEASON_DEFAULT_NUM)[:40], "started": int(b.get("started") or 0),
+                         "baseline": {str(k): int(v) for k, v in base.items() if str(k).isdigit()}}
+    if (b := block("history", kind=list, limit=200)) is not None:
+        out["history"] = [h for h in b if isinstance(h, dict) and isinstance(h.get("label"), str)][-24:]
+    if (b := block("fav")) is not None:
+        out["fav"] = {str(u): k for u, k in b.items() if str(u).isdigit() and k in GAMBLIN_GAMES}
+    if (b := block("color")) is not None:
+        out["color"] = {str(u): k for u, k in b.items() if str(u).isdigit() and k in PROFILE_COLORS}
+    if (b := block("opts")) is not None:
+        out["opts"] = {str(u): o for u, v in b.items() if str(u).isdigit() and (o := _clean_profile_opts(v))}
+    if (b := block("packs")) is not None:
+        bought = b.get("bought")
+        out["packs"] = {"day": str(b.get("day", ""))[:10], "bought": {str(k): int(v) for k, v in bought.items() if str(k).isdigit()} if isinstance(bought, dict) else {}}
+    if (b := block("bonus_events", limit=50)) is not None:
+        out["bonus_events"] = {str(i)[:20]: e for i, v in b.items() if (e := _clean_bonus_event(v))}
+    if (b := block("drops", limit=50)) is not None:
+        out["drops"] = {str(i)[:20]: d for i, v in b.items() if (d := _clean_drop(v))}
+    if (b := block("quests")) is not None:
+        out["quests"] = {str(u): r for u, v in b.items() if str(u).isdigit() and (r := _clean_quest_record(v))}
+    if (b := block("econ", limit=5_000)) is not None:
+        econ = {}
+        for f, v in b.items():
+            parts = str(f).split("|")
+            if isinstance(v, int) and not isinstance(v, bool) and 0 <= v <= 10 ** 12 and (f == "since" or (parts[0] in ("a", "d") and len(parts) in (3, 4))):
+                econ[str(f)] = v
+        out["econ"] = econ
+    return out
+
+
+def _validate_lottery(raw) -> dict:
+    if not isinstance(raw, dict):
+        raise ValueError("'lottery' is malformed")
+    state = raw.get("state")
+    out: dict = {"tickets": {}}
+    if isinstance(state, dict):
+        out["state"] = {"carry": max(0, min(10 ** 9, int(state.get("carry", 0)))), "drawn": str(state.get("drawn", ""))[:10]}
+        if isinstance(state.get("last"), dict):
+            out["state"]["last"] = json.loads(json.dumps(state["last"]))
+    tickets = raw.get("tickets", {})
+    if not isinstance(tickets, dict) or len(tickets) > 10:
+        raise ValueError("'lottery.tickets' is malformed")
+    for day, users in tickets.items():
+        if not _DAY_RE.match(str(day)) or not isinstance(users, dict) or len(users) > 50_000:
+            raise ValueError("'lottery.tickets' has a bad day")
+        for uid_s, mine in users.items():
+            if not _UID_RE.match(str(uid_s)) or not isinstance(mine, dict) or len(mine) > 200:
+                raise ValueError("'lottery.tickets' has a bad entry")
+            for n_s, picks in mine.items():
+                if not str(n_s).isdigit() or not isinstance(picks, list) or not 1 <= len(picks) <= 8 or any(isinstance(x, bool) or not isinstance(x, int) or not 0 <= x <= 999 for x in picks):
+                    raise ValueError("'lottery.tickets' has a bad ticket")
+                out["tickets"].setdefault(str(day), {}).setdefault(str(uid_s), {})[str(n_s)] = picks
+    return out
+
+
+def _extras_summary(data: dict) -> str:
+    """One line for the ?restore confirmation about what else is in the file."""
+    ex, lot = data.get("extras"), data.get("lottery")
+    if ex is None and lot is None:
+        return "• (This is an older backup: it has no codes, seasons, profiles, quests or lottery data, so those are left as they are.)\n"
+    ex = ex or {}
+    bits = [f"{len(ex.get('codes', {}))} redeem codes", f"{len(ex.get('limited', {}))} limited-shop items", f"{len(ex.get('history', []))} past seasons" + (" + the current season" if ex.get("season") else ""),
+            f"{len(set(ex.get('fav', {})) | set(ex.get('color', {})) | set(ex.get('opts', {})))} profiles", f"{len(ex.get('quests', {}))} quest records",
+            f"{len(ex.get('drops', {}))} drops, {len(ex.get('bonus_events', {}))} bonus events", f"{sum(len(u) for d in (lot or {}).get('tickets', {}).values() for u in d.values())} lottery tickets"]
+    return "• Also: " + ", ".join(bits) + ". These are **added or overwritten** (nothing newer is deleted); the season, its history, today's game schedule and slot packs are **replaced**; economy counters only go up.\n"
+
+
+def _full_backup() -> dict:
+    """Everything that must survive a disaster: the points data plus the extras (codes, seasons, profiles, quests, drops, bonus events,
+    the economy ledger ...) and the lottery."""
+    data = POINTS.backup_data()
+    data["extras"] = EXTRAS.backup_data()
+    data["lottery"] = POINTS.lottery_backup()
+    return data
 
 
 def _validate_backup(raw: bytes) -> tuple[dict | None, str | None]:
@@ -8101,6 +8351,10 @@ def _validate_backup(raw: bytes) -> tuple[dict | None, str | None]:
             cleaned = _clean_shop_state(st)
             if cleaned:
                 clean["shop"][str(k)] = cleaned
+        if "extras" in data:                                  # backups made before v15 have none: that is fine
+            clean["extras"] = _validate_extras(data["extras"])
+        if "lottery" in data:
+            clean["lottery"] = _validate_lottery(data["lottery"])
     except (ValueError, TypeError) as exc:
         return None, f"The backup is damaged: {exc}."
     return clean, None
@@ -8134,6 +8388,20 @@ class RestoreView(discord.ui.View):
             await interaction.response.edit_message(content=f"❌ {PTS_CAP} aren't loaded yet — try again in a minute.", view=None)
             return
         counts = POINTS.restore_data(self.data)
+        try:
+            if "lottery" in self.data:
+                counts.update(POINTS.lottery_restore(self.data["lottery"]))
+            if "extras" in self.data:
+                counts.update(await EXTRAS.restore_data(self.data["extras"]))
+        except StoreError as exc:
+            logger.warning("Restore of the extras hit a database error: %s", exc)
+            counts["extras NOT fully saved (database error)"] = 1
+        for drop_id in EXTRAS.drops:
+            if drop_id not in _drop_tasks:
+                _start_drop_timer(drop_id)
+        for event_id, event in EXTRAS.bonus_events.items():
+            if event["end"] and event_id not in _bonus_tasks:
+                _start_bonus_timer(event_id)
         await interaction.response.edit_message(content="✅ Restored in memory. Saving to the database…", view=None)
         ok, _, detail = await POINTS.flush("restore")
         if POINTS.store is None:
@@ -8590,6 +8858,7 @@ def _reset_announce_embed() -> discord.Embed:
     lines = [
         f"🎁 `/daily` — claim your free {PTS_NAME} and keep your streak going 🔥",
         f"🎰 `/slots` — your **{_free_spins()} free spins** are back (bonus packs too)",
+        "📜 `/quest` — fresh daily quests are ready (and your weekly ones are still going)",
         "🎟️ `/lottery` — a new draw is open: buy tickets, one winner takes the whole pot",
         ask,
         f"💸 `/pay` — your {pamt(PAY_DAILY_CAP)} sending limit is back",
@@ -8794,6 +9063,7 @@ def _lottery_draw(day: str, rng: random.Random | None = None) -> dict | None:
     if len(tickets) < LOTTERY_MIN_PLAYERS:                                 # not enough people: give everything back
         for uid, n in tickets.items():
             POINTS.add_balance(uid, n * LOTTERY_COST)
+            EXTRAS.econ_add("in", "lottery", n * LOTTERY_COST)
         result = dict(base, kind="refund", pot=0, carry=carry)
     else:
         ghosts = rng.choice(LOTTERY_EMPTY_TICKETS)
@@ -8812,6 +9082,8 @@ def _lottery_draw(day: str, rng: random.Random | None = None) -> dict | None:
                     break
                 pick -= n
             POINTS.add_balance(winner, pot)
+            EXTRAS.econ_add("in", "lottery", pot - bonus)                   # what the pot held from tickets and roll-overs
+            EXTRAS.econ_add("in", "bonus", bonus)                           # what a bonus event added tonight
             carry = LOTTERY_SEED
             result = dict(base, kind="win", pot=pot, carry=carry, winner=winner, winner_tickets=tickets[winner], ghosts=ghosts)
     POINTS.finish_lottery(day, carry, result)
@@ -9184,6 +9456,8 @@ EXTRA_KEY_SEASON_HIST = "milo:season:history"
 EXTRA_KEY_COLOR = "milo:profile:color"        # HASH user id -> colour key from PROFILE_COLORS; absent = default blurple
 EXTRA_KEY_PACKS = "milo:slots:packs"          # STRING JSON {"day": "YYYY-MM-DD", "bought": {user id: bonus spins bought today}}
 EXTRA_KEY_FAV = "milo:profile:fav"            # HASH user id -> game kind (slots / bj / duck / roulette); absent = auto (most played)
+EXTRA_KEY_ECON = "milo:economy"               # HASH "a|<in/out>|<cat>" = all-time total, "d|<day>|<in/out>|<cat>" = that day (last ~15 days), "since" = first tracked
+EXTRA_KEY_QUESTS = "milo:quests"              # HASH user id -> JSON quest progress of today / this week (stale ones are deleted)
 EXTRA_KEY_BONUS = "milo:bonusevents"          # HASH event id -> JSON of a running bonus event (deleted when it ends)
 EXTRA_KEY_DROPS = "milo:drops"                 # HASH drop id -> JSON of a running Present Drop (deleted when it ends)
 EXTRA_KEY_DROP_CLAIMED = "milo:drop:claimed:"  # SET <drop id>: user ids that already grabbed it (deleted when it ends)
@@ -9258,6 +9532,11 @@ class ExtraData:
         self.opts: dict[int, dict] = {}                  # /customize: about-me text, hidden sections, avatar size of the /inspect card
         self.packs: dict = {"day": "", "bought": {}}     # bonus spins bought today (see _packs_bought)
         self.bonus_events: dict[str, dict] = {}          # running bonus events: id -> {"n","b":{kind: amount},"end","g","ch","msg","by"}
+        self.econ: dict[str, int] = {}                   # economy ledger (see econ_add)
+        self._econ_pending: dict[str, int] = {}          # increments not saved yet (HINCRBY at the next flush)
+        self._econ_since_new = False
+        self.quests: dict[int, dict] = {}                # user id -> quest progress (see quest_progress)
+        self._quest_dirty: set[int] = set()
         self.drops: dict[str, dict] = {}                 # running Present Drops: id -> {"g","ch","msg","amt","end","theme","text","by"}
         self.drop_claimed: dict[str, set[int]] = {}      # drop id -> user ids that grabbed it
         self._drop_lock = asyncio.Lock()
@@ -9386,7 +9665,174 @@ class ExtraData:
                 logger.warning("Couldn't delete retired entries from the database (they stay ignored).")
         await self._load_drops(store)
         await self._load_bonus_events(store)
+        await self._load_econ_and_quests(store)
         self.ready = True
+
+    async def _load_econ_and_quests(self, store) -> None:
+        """The economy ledger and quest progress. Old days / old weeks are deleted so the database stays small."""
+        day = _day_info()[0]
+        cutoff = _days_ago(day, ECON_KEEP_DAYS)
+        loaded: dict[str, int] = {}
+        stale: list[list] = []
+        for field_name, raw in _flat_pairs(await store._cmd("HGETALL", EXTRA_KEY_ECON)):
+            try:
+                value = int(raw)
+            except (TypeError, ValueError):
+                continue
+            parts = str(field_name).split("|")
+            if parts[0] == "d" and len(parts) == 4 and parts[1] < cutoff:
+                stale.append(["HDEL", EXTRA_KEY_ECON, field_name])
+            elif field_name == "since" or (parts[0] in ("a", "d") and len(parts) in (3, 4)):
+                loaded[str(field_name)] = value
+        for field_name, n in self._econ_pending.items():
+            loaded[field_name] = loaded.get(field_name, 0) + n
+        self.econ = loaded
+        week, prev_week = _week_id(day), _week_id(_days_ago(day, 7))
+        quests: dict[int, dict] = {}
+        for uid, raw in _flat_pairs(await store._cmd("HGETALL", EXTRA_KEY_QUESTS)):
+            rec = _clean_quest_record(raw)
+            if not str(uid).isdigit():
+                continue
+            if rec is None or rec.get("w") not in (week, prev_week) and rec.get("d") != day:
+                stale.append(["HDEL", EXTRA_KEY_QUESTS, uid])
+            else:
+                quests[int(uid)] = rec
+        for uid, rec in self.quests.items():                              # progress made in memory before this load finished wins
+            quests[uid] = rec
+        self.quests = quests
+        if stale:
+            try:
+                await store.pipeline(stale[:500])
+            except StoreError:
+                logger.warning("Couldn't delete old economy/quest entries from the database (they stay ignored).")
+
+    async def _pipe(self, cmds: list[list]) -> None:
+        """Run commands in one round trip and raise StoreError if ANY of them failed (the pipeline reports errors per command)."""
+        for item in await self.store.pipeline(cmds):
+            if not isinstance(item, dict) or "error" in item:
+                raise StoreError(f"Upstash refused a command: {str(item)[:160]}")
+
+    # ---- economy ledger ----------------------------------------------------------------------
+    def econ_add(self, flow: str, cat: str, n: int) -> None:
+        """Count points created ('in') or removed ('out') under a category. Memory first; saved with HINCRBY at the next flush."""
+        n = int(n)
+        if n <= 0 or cat not in (ECON_IN if flow == "in" else ECON_OUT):
+            return
+        day = _day_info()[0]
+        for field_name in (f"a|{flow}|{cat}", f"d|{day}|{flow}|{cat}"):
+            self.econ[field_name] = self.econ.get(field_name, 0) + n
+            self._econ_pending[field_name] = self._econ_pending.get(field_name, 0) + n
+        if "since" not in self.econ:
+            self.econ["since"] = int(time.time())
+            self._econ_since_new = True
+
+    def econ_sum(self, flow: str, cat: str, days: list[str] | None = None) -> int:
+        """All-time total (days=None) or the total over the given days."""
+        if days is None:
+            return self.econ.get(f"a|{flow}|{cat}", 0)
+        return sum(self.econ.get(f"d|{d}|{flow}|{cat}", 0) for d in days)
+
+    async def _flush_econ_and_quests(self) -> None:
+        store = self.store
+        if store is None:
+            return
+        if self._econ_pending or self._econ_since_new:
+            sent = dict(self._econ_pending)
+            cmds = [["HINCRBY", EXTRA_KEY_ECON, f, str(n)] for f, n in sent.items()]
+            if self._econ_since_new:
+                cmds.append(["HSETNX", EXTRA_KEY_ECON, "since", str(self.econ["since"])])
+            try:
+                await self._pipe(cmds)
+                for f, n in sent.items():
+                    left = self._econ_pending.get(f, 0) - n
+                    if left > 0:
+                        self._econ_pending[f] = left
+                    else:
+                        self._econ_pending.pop(f, None)
+                self._econ_since_new = False
+            except StoreError as exc:
+                logger.warning("Couldn't save the economy ledger (it stays in memory and is retried): %s", exc)
+        for uid in list(self._quest_dirty):
+            await self._save_quest(uid)
+
+    async def _save_quest(self, uid: int) -> bool:
+        store = self.store
+        if store is None:
+            return True
+        rec = self.quests.get(uid)
+        try:
+            if rec:
+                await store._cmd("HSET", EXTRA_KEY_QUESTS, str(uid), json.dumps(rec, separators=(",", ":")))
+            else:
+                await store._cmd("HDEL", EXTRA_KEY_QUESTS, str(uid))
+            self._quest_dirty.discard(uid)
+            return True
+        except StoreError as exc:
+            logger.warning("Couldn't save quest progress of %s (retried at the next save): %s", uid, exc)
+            return False
+
+    # ---- quests ----------------------------------------------------------------------------
+    def _quest_rec(self, uid: int, day: str) -> dict:
+        week = _week_id(day)
+        rec = self.quests.setdefault(uid, {})
+        if rec.get("d") != day:
+            rec["d"], rec["dp"], rec["dc"] = day, {}, []
+            rec.pop("db", None)
+        if rec.get("w") != week:
+            rec["w"], rec["wp"], rec["wc"] = week, {}, []
+            rec.pop("wb", None)
+        return rec
+
+    def quest_progress(self, uid: int, event: str, n: int = 1, kind: str | None = None) -> None:
+        """Count an action towards today's and this week's quests ('spin', 'spin_win', 'daily', 'ticket', 'pay', 'gamblin' + kind, 'gamblin_win')."""
+        day = _day_info()[0]
+        rec = None
+        for scope, quests in (("d", _daily_quests(day)), ("w", _weekly_quests())):
+            for q in quests:
+                if q["event"] != event and not (kind and q["event"] == f"{event}:{kind}"):
+                    continue
+                rec = rec if rec is not None else self._quest_rec(uid, day)
+                prog = rec[scope + "p"]
+                cur = prog.get(q["id"], 0)
+                if cur < q["goal"]:
+                    prog[q["id"]] = min(q["goal"], cur + n)
+                    self._quest_dirty.add(uid)
+
+    def quest_status(self, uid: int) -> dict:
+        """Everything /quest shows: for each scope the quests with progress, claimed flags and the all-done bonus."""
+        day = _day_info()[0]
+        rec = self._quest_rec(uid, day) if uid in self.quests else {"dp": {}, "dc": [], "wp": {}, "wc": []}
+        out = {}
+        for scope, quests, bonus in (("d", _daily_quests(day), QUEST_DAILY_BONUS), ("w", _weekly_quests(), QUEST_WEEKLY_BONUS)):
+            prog, claimed = rec.get(scope + "p", {}), rec.get(scope + "c", [])
+            rows = [dict(q, progress=min(q["goal"], prog.get(q["id"], 0)), claimed=q["id"] in claimed) for q in quests]
+            out[scope] = {"rows": rows, "bonus": bonus, "bonus_claimed": bool(rec.get(scope + "b")),
+                          "all_claimed": bool(rows) and all(r["claimed"] for r in rows)}
+        return out
+
+    async def quest_claim(self, uid: int) -> tuple[int, list[str]]:
+        """Pay every finished, unclaimed quest (and the all-done bonus of a scope). The check and the payment have no awaits
+        in between, so a double press can't pay twice. Returns (points, lines)."""
+        day = _day_info()[0]
+        rec = self._quest_rec(uid, day)
+        total, lines = 0, []
+        for scope, quests, bonus, label in (("d", _daily_quests(day), QUEST_DAILY_BONUS, "daily"), ("w", _weekly_quests(), QUEST_WEEKLY_BONUS, "weekly")):
+            prog, claimed = rec[scope + "p"], rec[scope + "c"]
+            for q in quests:
+                if prog.get(q["id"], 0) >= q["goal"] and q["id"] not in claimed:
+                    claimed.append(q["id"])
+                    total += q["reward"]
+                    lines.append(f"✅ {q['text']} · **+{q['reward']:,}**")
+            if quests and all(q["id"] in claimed for q in quests) and not rec.get(scope + "b"):
+                rec[scope + "b"] = 1
+                total += bonus
+                lines.append(f"🏆 All {label} quests done · **+{bonus:,}**")
+        if total:
+            POINTS.add_balance(uid, total)
+            self.econ_add("in", "quests", total)
+            self._quest_dirty.add(uid)
+            await self._save_quest(uid)
+        return total, lines
 
     async def _load_bonus_events(self, store) -> None:
         res = await store._cmd("HGETALL", EXTRA_KEY_BONUS)
@@ -9421,6 +9867,93 @@ class ExtraData:
                     return f"I couldn't save that to the database ({exc}). The bonus was not started."
             self.bonus_events[event_id] = event
         return None
+
+    # ---- backup / restore of everything in the extras (see _full_backup) --------------------------
+    def backup_data(self) -> dict:
+        return {
+            "codes": {c: dict(v) for c, v in self.codes.items()},
+            "used": {c: sorted(u) for c, u in self.used.items() if u},
+            "limited": {i: dict(v) for i, v in self.limited.items()},
+            "daily_games": json.loads(json.dumps(self.daily)),
+            "season": json.loads(json.dumps(self.season)),
+            "history": json.loads(json.dumps(self.history)),
+            "fav": {str(u): k for u, k in self.fav.items()},
+            "color": {str(u): k for u, k in self.color.items()},
+            "opts": {str(u): dict(v) for u, v in self.opts.items()},
+            "packs": json.loads(json.dumps(self.packs)),
+            "bonus_events": {i: dict(e) for i, e in self.bonus_events.items()},
+            "drops": {i: dict(d, claimed=sorted(self.drop_claimed.get(i, ()))) for i, d in self.drops.items()},
+            "quests": {str(u): json.loads(json.dumps(r)) for u, r in self.quests.items()},
+            "econ": dict(self.econ),
+        }
+
+    async def restore_data(self, data: dict) -> dict[str, int]:
+        """Apply the (validated) extras of a backup. Codes, limited items, profile options, quests, running drops and bonus events
+        are ADDED or overwritten (nothing newer is deleted); the season, its history, today's game schedule and today's slot packs
+        are REPLACED; economy counters only ever go UP. Returns counts."""
+        counts: dict[str, int] = {}
+        cmds: list[list] = []
+        now = time.time()
+        async with self._lock:
+            for code, entry in (data.get("codes") or {}).items():
+                if code not in DEFAULT_REDEEM_CODES:
+                    self.codes[code] = entry
+                    cmds.append(["HSET", EXTRA_KEY_CODES, code, json.dumps(entry, separators=(",", ":"))])
+            counts["codes"] = len(data.get("codes") or {})
+            for code, uids in (data.get("used") or {}).items():
+                self.used.setdefault(code, set()).update(uids)
+                for i in range(0, len(uids), 500):
+                    cmds.append(["SADD", EXTRA_KEY_USED + code, *[str(u) for u in uids[i:i + 500]]])
+            for item_id, entry in (data.get("limited") or {}).items():
+                self.limited[item_id] = entry
+                cmds.append(["HSET", EXTRA_KEY_LIMITED, item_id, json.dumps(entry, separators=(",", ":"))])
+            counts["limited items"] = len(data.get("limited") or {})
+            for field_name, key, mem in (("fav", EXTRA_KEY_FAV, self.fav), ("color", EXTRA_KEY_COLOR, self.color)):
+                for uid_s, value in (data.get(field_name) or {}).items():
+                    mem[int(uid_s)] = value
+                    cmds.append(["HSET", key, uid_s, value])
+            for uid_s, value in (data.get("opts") or {}).items():
+                self.opts[int(uid_s)] = value
+                cmds.append(["HSET", EXTRA_KEY_OPTS, uid_s, json.dumps(value, separators=(",", ":"))])
+            counts["profiles"] = len(set(data.get("fav") or {}) | set(data.get("color") or {}) | set(data.get("opts") or {}))
+            for uid_s, rec in (data.get("quests") or {}).items():
+                self.quests[int(uid_s)] = rec
+                cmds.append(["HSET", EXTRA_KEY_QUESTS, uid_s, json.dumps(rec, separators=(",", ":"))])
+                self._quest_dirty.discard(int(uid_s))
+            counts["quest records"] = len(data.get("quests") or {})
+            for event_id, event in (data.get("bonus_events") or {}).items():
+                if event_id not in self.bonus_events and (event["end"] == 0 or event["end"] > now):       # only events that are still running
+                    self.bonus_events[event_id] = event
+                    cmds.append(["HSET", EXTRA_KEY_BONUS, event_id, json.dumps(event, separators=(",", ":"))])
+                    counts["bonus events"] = counts.get("bonus events", 0) + 1
+            for drop_id, drop in (data.get("drops") or {}).items():
+                claimed = set(drop.pop("claimed", []))
+                if drop["end"] > now:                                                                      # a drop that already ended stays ended
+                    if drop_id not in self.drops:
+                        self.drops[drop_id] = drop
+                        cmds.append(["HSET", EXTRA_KEY_DROPS, drop_id, json.dumps(drop, separators=(",", ":"))])
+                        counts["present drops"] = counts.get("present drops", 0) + 1
+                    self.drop_claimed.setdefault(drop_id, set()).update(claimed)
+                    for i in range(0, len(claimed), 500):
+                        cmds.append(["SADD", EXTRA_KEY_DROP_CLAIMED + drop_id, *[str(u) for u in sorted(claimed)[i:i + 500]]])
+            for field_name, value in (data.get("econ") or {}).items():
+                new = max(self.econ.get(field_name, 0), value)
+                if new != self.econ.get(field_name, 0) or field_name not in self.econ:
+                    self.econ[field_name] = new
+                    self._econ_pending.pop(field_name, None)                                               # the absolute value below already includes it
+                    cmds.append(["HSET", EXTRA_KEY_ECON, field_name, str(new)])
+            counts["economy counters"] = len(data.get("econ") or {})
+            self._econ_since_new = False if "since" in self.econ else self._econ_since_new
+        if self.store is not None:
+            for i in range(0, len(cmds), 200):
+                await self._pipe(cmds[i:i + 200])
+        for key, mem_name, value in ((EXTRA_KEY_SEASON, "season", data.get("season")), (EXTRA_KEY_SEASON_HIST, "history", data.get("history")),
+                                     (EXTRA_KEY_DAILYG, "daily", data.get("daily_games")), (EXTRA_KEY_PACKS, "packs", data.get("packs"))):
+            if value is not None:
+                setattr(self, mem_name, value)
+                await self.save_key(key, json.dumps(value, separators=(",", ":")))
+                counts[{"season": "season", "history": "past seasons", "daily": "daily game schedule", "packs": "slot pack counters"}[mem_name]] = len(value) if isinstance(value, list) else 1
+        return {k: v for k, v in counts.items() if v}
 
     async def bonus_finish(self, event_id: str) -> dict | None:
         async with self._lock:
@@ -9487,6 +10020,7 @@ class ExtraData:
                     return "used", drop
             claimed.add(uid)
             POINTS.add_balance(uid, drop["amt"])
+            self.econ_add("in", "drops", drop["amt"])
             return "ok", drop
 
     async def drop_finish(self, drop_id: str) -> dict | None:
@@ -9542,6 +10076,7 @@ class ExtraData:
     async def flush(self) -> None:
         for key, value in list(self._dirty.items()):
             await self.save_key(key, value)
+        await self._flush_econ_and_quests()
 
     async def _refresh_codes(self) -> None:
         store = self.store
@@ -9701,6 +10236,7 @@ class ExtraData:
                     continue
                 if p[0] == "yarns":
                     POINTS.add_balance(uid, int(p[1]))
+                    self.econ_add("in", "codes", int(p[1]))
                     lines.append(f"+{pfmt(int(p[1]))}")
                 else:
                     item = str(p[1])
@@ -10327,6 +10863,192 @@ async def shop_slash(interaction: discord.Interaction):
 
 
 # ---------------------------------------------------------------------------
+# 📊 ECONOMY LEDGER and 📜 QUESTS
+#
+# The ledger counts every point created ("in") and removed ("out") by category, so ?economy can show where the
+# points come from and go. Quests are small daily and weekly goals, paid when the player presses Claim in /quest.
+# ---------------------------------------------------------------------------
+ECON_IN: dict[str, str] = {
+    "slots": "🎰 Slots wins", "daily": "🎁 /daily rewards", "bonus": "🎉 Bonus events", "drops": "🎁 Present Drops", "codes": "🎟️ Redeem codes",
+    "quests": "📜 Quests", "gamblin": "🎲 Gamblin wins", "lottery": "🎟️ Lottery prizes and refunds", "manager": "🛠️ Manager grants",
+}
+ECON_OUT: dict[str, str] = {
+    "shop": "🛍️ Shop", "packs": "🎰 Bonus spin packs", "fees": "💸 /pay fees (burned)", "insurance": "🛟 Streak insurance",
+    "lottery": "🎟️ Lottery tickets", "gamblin": "🎲 Gamblin losses", "manager": "🛠️ Manager removals", "slots": "🎰 Paid spin costs",
+}
+ECON_KEEP_DAYS = 15                                    # per-day ledger entries older than this are deleted
+
+QUEST_DAILY_BONUS = 25                                 # extra for finishing every daily quest
+QUEST_WEEKLY_BONUS = 150                               # extra for finishing every weekly quest
+QUEST_GAME_REWARD = 20                                 # a quest "Play today's <game>"
+# (id, event, goal, reward, text). Events: spin, spin_win, daily, ticket, pay, gamblin, gamblin_win ("gamblin:<kind>" = one particular game).
+QUEST_DAILY_BASE = [
+    ("q_spin", "spin", 10, 15, "Spin the slots {goal} times"),
+    ("q_ticket", "ticket", 1, 10, "Buy a lottery ticket"),
+    ("q_daily", "daily", 1, 10, "Claim your `/daily` reward"),
+]
+QUEST_DAILY_POOL = [                                    # one of these is picked per day
+    ("q_win3", "spin_win", 3, 15, "Win {goal} slots spins"),
+    ("q_gamblin", "gamblin", 1, 20, "Play any Gamblin game"),
+    ("q_gwin", "gamblin_win", 1, 25, "Win a Gamblin game"),
+    ("q_pay", "pay", 1, 10, "Send a friend some points with `/pay`"),
+]
+QUEST_WEEKLY = [
+    ("w_spin", "spin", 150, 100, "Spin the slots {goal} times"),
+    ("w_daily", "daily", 7, 100, "Claim `/daily` on {goal} days"),
+    ("w_gamblin", "gamblin", 5, 75, "Play {goal} Gamblin games"),
+]
+
+
+def _days_ago(day: str, n: int) -> str:
+    for _ in range(n):
+        day = _day_before(day)
+    return day
+
+
+def _week_id(day: str) -> str:
+    """'2026-W48': the ISO week (Monday to Sunday) of a YYYY-MM-DD day."""
+    iso = datetime.strptime(day, "%Y-%m-%d").isocalendar()
+    return f"{iso[0]}-W{iso[1]:02d}"
+
+
+def _quest_dict(t: tuple) -> dict:
+    qid, event, goal, reward, text = t
+    return {"id": qid, "event": event, "goal": goal, "reward": reward, "text": text.format(goal=goal)}
+
+
+def _daily_quests(day: str) -> list[dict]:
+    """Today's quests: the three standards, one pick from the pool (the same for everybody that day), and up to two
+    'play today's game' quests from the Gamblin games Milo scheduled for today."""
+    quests = [_quest_dict(t) for t in QUEST_DAILY_BASE]
+    quests.append(_quest_dict(random.Random(day).choice(QUEST_DAILY_POOL)))
+    if EXTRAS.daily.get("day") == day:
+        seen: list[str] = []
+        for g in sorted(EXTRAS.daily.get("games", []), key=lambda x: x.get("ts", 0)):
+            kind = g.get("kind")
+            if kind in GAMBLIN_GAMES and kind not in seen and g.get("status") != "missed":
+                seen.append(kind)
+        for kind in seen[:2]:
+            emoji, name, _ = GAMBLIN_GAMES[kind]
+            quests.append({"id": f"q_g_{kind}", "event": f"gamblin:{kind}", "goal": 1, "reward": QUEST_GAME_REWARD, "text": f"Play today's {emoji} {name} game"})
+    return quests
+
+
+def _weekly_quests() -> list[dict]:
+    return [_quest_dict(t) for t in QUEST_WEEKLY]
+
+
+def _clean_quest_record(raw) -> dict | None:
+    try:
+        data = json.loads(raw) if isinstance(raw, str) else raw
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    out: dict = {}
+    for scope in ("d", "w"):
+        key = data.get(scope)
+        if isinstance(key, str) and len(key) <= 10:
+            out[scope] = key
+            prog = data.get(scope + "p")
+            out[scope + "p"] = {str(k)[:30]: int(v) for k, v in prog.items() if isinstance(v, int) and 0 <= v <= 100_000} if isinstance(prog, dict) else {}
+            claimed = data.get(scope + "c")
+            out[scope + "c"] = [str(x)[:30] for x in claimed][:30] if isinstance(claimed, list) else []
+            if data.get(scope + "b"):
+                out[scope + "b"] = 1
+    return out if "d" in out or "w" in out else None
+
+
+def _next_week_ts() -> int:
+    now = datetime.now(_LIMIT_TZ)
+    ahead = (7 - now.weekday()) % 7 or 7
+    nxt = (now + timedelta(days=ahead)).replace(hour=0, minute=0, second=0, microsecond=0)
+    return int(nxt.timestamp())
+
+
+def _quest_bar(done: int, goal: int) -> str:
+    filled = round(8 * done / goal) if goal else 8
+    return "▰" * filled + "▱" * (8 - filled)
+
+
+def _quest_ready_points(status: dict) -> int:
+    """What pressing Claim would pay right now."""
+    total = 0
+    for sc in status.values():
+        rows = sc["rows"]
+        total += sum(r["reward"] for r in rows if r["progress"] >= r["goal"] and not r["claimed"])
+        if rows and all(r["progress"] >= r["goal"] for r in rows) and not sc["bonus_claimed"]:
+            total += sc["bonus"]
+    return total
+
+
+def _quest_embed(uid: int) -> discord.Embed:
+    status = EXTRAS.quest_status(uid)
+    e = discord.Embed(title="📜 Your quests", color=discord.Color.gold(),
+                      description=f"Finish quests, then press **Claim** to collect the {PTS_NAME}. Progress counts automatically.")
+    titles = {"d": f"📅 Daily quests — new ones <t:{int(time.time()) + _day_info()[1]}:R>", "w": f"🗓️ Weekly quests — reset <t:{_next_week_ts()}:R>"}
+    for scope in ("d", "w"):
+        sc = status[scope]
+        lines = []
+        for r in sc["rows"]:
+            icon = "✅" if r["claimed"] else ("🎁" if r["progress"] >= r["goal"] else "▫️")
+            tail = " · claimed" if r["claimed"] else (" · **ready!**" if r["progress"] >= r["goal"] else "")
+            lines.append(f"{icon} {r['text']}\n　{_quest_bar(r['progress'], r['goal'])} {r['progress']:,}/{r['goal']:,} · +{pfmt(r['reward'])}{tail}")
+        lines.append(f"{'✅' if sc['bonus_claimed'] else '🏆'} Finish them all: **+{pfmt(sc['bonus'])}**" + (" · claimed" if sc["bonus_claimed"] else ""))
+        e.add_field(name=titles[scope], value="\n".join(lines)[:1020], inline=False)
+    return e
+
+
+class QuestView(discord.ui.View):
+    def __init__(self, owner_id: int) -> None:
+        super().__init__(timeout=300)
+        self.owner_id = owner_id
+        self._build()
+
+    def _build(self) -> None:
+        self.clear_items()
+        ready = _quest_ready_points(EXTRAS.quest_status(self.owner_id))
+        claim = discord.ui.Button(label=f"Claim +{ready:,}" if ready else "Nothing to claim yet", emoji="🎁", disabled=not ready,
+                                  style=discord.ButtonStyle.success if ready else discord.ButtonStyle.secondary, row=0)
+        claim.callback = self._claim
+        self.add_item(claim)
+        refresh = discord.ui.Button(label="Refresh", emoji="🔄", style=discord.ButtonStyle.secondary, row=0)
+        refresh.callback = self._refresh
+        self.add_item(refresh)
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.owner_id:
+            await interaction.response.send_message("Open your own with `/quest` 🐾", ephemeral=True)
+            return False
+        return True
+
+    async def _refresh(self, interaction: discord.Interaction) -> None:
+        self._build()
+        await interaction.response.edit_message(content=None, embed=_quest_embed(self.owner_id), view=self)
+
+    async def _claim(self, interaction: discord.Interaction) -> None:
+        blocked = frozen_block(self.owner_id)
+        if blocked:
+            await interaction.response.send_message(blocked, ephemeral=True)
+            return
+        total, lines = await EXTRAS.quest_claim(self.owner_id)
+        self._build()
+        text = (f"🎁 **Claimed +{pfmt(total)}!** Balance: {pamt(POINTS.points(self.owner_id))}\n" + "\n".join(lines)) if total else "Nothing to claim yet — keep going! 🐾"
+        await interaction.response.edit_message(content=text, embed=_quest_embed(self.owner_id), view=self)
+
+
+@bot.tree.command(name="quest", description="Your daily and weekly quests: finish them and claim the rewards.")
+async def quest_slash(interaction: discord.Interaction):
+    if interaction.guild is not None and not is_allowed_guild(interaction.guild.id):
+        await interaction.response.send_message("This bot is not configured for this server.", ephemeral=True)
+        return
+    if not (POINTS.ready and EXTRAS.ready):
+        await interaction.response.send_message(_POINTS_UNAVAILABLE, ephemeral=True)
+        return
+    await interaction.response.send_message(embed=_quest_embed(interaction.user.id), view=QuestView(interaction.user.id), ephemeral=True)
+
+
+# ---------------------------------------------------------------------------
 # 🎁 PRESENT DROP: a manager-started, time-limited event. Everyone can grab the same gift once, as many people as
 # want, until the time is up; then the button is disabled automatically. One mechanism for every occasion: the
 # theme only changes the emoji, title and colour (Christmas, New Year, birthday ...).
@@ -10539,6 +11261,84 @@ async def handle_pd_click(interaction: discord.Interaction, custom_id: str) -> N
         await say("⏰ This drop is over. Catch the next one! 🐾")
     else:
         await say("I couldn't record that just now. Please try again in a moment.")
+
+
+# ---------------------------------------------------------------------------
+# 📊 ?economy (where the points come from and go) and 🩺 ?status (is Milo healthy?)
+# ---------------------------------------------------------------------------
+def _economy_embed() -> discord.Embed:
+    today = _day_info()[0]
+    days7 = [_days_ago(today, i) for i in range(7)]
+    balances = [b for b in POINTS.balance.values() if b > 0]
+    total = sum(balances)
+    e = discord.Embed(title="📊 Economy report", color=discord.Color.teal())
+    since = EXTRAS.econ.get("since")
+    top = max(balances) if balances else 0
+    e.description = (f"**{pfmt(total)}** in circulation across **{len(balances):,}** players"
+                     + (f" · average **{total // len(balances):,}** · the richest holds **{top * 100 // total}%**" if total else "")
+                     + f"\n🎟️ **{pfmt(POINTS.lottery.get('carry', 0))}** is held in the lottery pot (not in circulation)\n"
+                     + (f"Flows are tracked since <t:{since}:D> — before that nothing was counted." if since else "No flows tracked yet. Play a little and run this again."))
+    sums: dict[str, dict[str, tuple[int, int, int]]] = {}
+    for flow, cats in (("in", ECON_IN), ("out", ECON_OUT)):
+        rows, tot_all, tot_7, tot_today = [], 0, 0, 0
+        for cat, label in cats.items():
+            a, w, t = EXTRAS.econ_sum(flow, cat), EXTRAS.econ_sum(flow, cat, days7), EXTRAS.econ_sum(flow, cat, [today])
+            tot_all, tot_7, tot_today = tot_all + a, tot_7 + w, tot_today + t
+            if a:
+                rows.append((a, f"{label} — {a:,} · 7d {w:,} · today {t:,}"))
+        rows.sort(reverse=True)
+        sums[flow] = {"total": (tot_all, tot_7, tot_today)}
+        title = "📥 Created (where points came from)" if flow == "in" else "📤 Removed (where points went)"
+        e.add_field(name=title, value=("\n".join(r for _, r in rows) + f"\n**Total — {tot_all:,} · 7d {tot_7:,} · today {tot_today:,}**") if rows else "Nothing yet", inline=False)
+    (in_all, in_7, in_t), (out_all, out_7, out_t) = sums["in"]["total"], sums["out"]["total"]
+    e.add_field(name="⚖️ Net (created − removed)", value=f"All tracked time **{in_all - out_all:+,}** · last 7 days **{in_7 - out_7:+,}** · today **{in_t - out_t:+,}**\n"
+                "_Gambling and the lottery move points around, so only part of this is new money._", inline=False)
+    first_day = _days_ago(today, 6)
+    active = sum(1 for v in POINTS.daily.values() if v.partition(":")[0] >= first_day)
+    if active and in_7:
+        made, kept = in_7 / 7 / active, (in_7 - out_7) / 7 / active
+        lines = [f"👥 **{active}** active players (claimed `/daily` in the last 7 days)",
+                 f"Each creates about **{made:,.0f}** a day and keeps about **{kept:,.0f}** a day on average (last 7 days)."]
+        prices = sorted({shop_price(i) for i, v in CATALOG.items() if v.get("listed") and v.get("price")})
+        if prices and kept > 0:
+            picks = [prices[0], prices[len(prices) // 2], prices[-1]]
+            lines.append("Shop price check (days of average saving): " + " · ".join(f"{pfmt(pr)} ≈ **{pr / kept:,.0f}** days" for pr in picks))
+        elif prices:
+            lines.append("The average player isn't saving anything right now, so shop prices look very far away.")
+        e.add_field(name="🧮 Is the shop priced right?", value="\n".join(lines)[:1020], inline=False)
+    return e
+
+
+async def _status_embed() -> discord.Embed:
+    e = discord.Embed(title=f"🩺 Milo status — {BOT_VERSION}", color=discord.Color.green())
+    e.description = f"Up for **{_format_wait(time.time() - START_TIME)}** (since <t:{int(START_TIME)}:f>) · Python {sys.version.split()[0]} · discord.py {discord.__version__}"
+    store = POINTS.store
+    if store is None:
+        db = "⚠️ **Not configured** — everything is memory only and is lost on a restart"
+    else:
+        started = time.perf_counter()
+        try:
+            await store._cmd("PING")
+            db = f"✅ Upstash answered in **{(time.perf_counter() - started) * 1000:,.0f} ms**"
+        except Exception as exc:
+            db = f"❌ Upstash is **not reachable**: {str(exc)[:120]}"
+    e.add_field(name="💾 Database", value=db, inline=False)
+    saved = f"<t:{int(POINTS.last_saved)}:R>" if POINTS.last_saved else "not yet since this start"
+    pending = POINTS.unsaved_users()
+    extras_pending = len(EXTRAS._dirty) + len(EXTRAS._econ_pending) + len(EXTRAS._quest_dirty)
+    e.add_field(name="🔄 Saving", value=(f"Points loaded: {'✅' if POINTS.ready else '❌ not yet'} · Extras loaded: {'✅' if EXTRAS.ready else '❌ not yet'}\n"
+                                         f"Last save: {saved}" + (f" · last error: `{str(POINTS.last_error)[:100]}`" if POINTS.last_error else "") + "\n"
+                                         f"Unsaved: **{len(pending)}** people, **{extras_pending}** other changes (saved every {POINTS_SAVE_SECONDS // 60} min; `?updateDB` saves now)"), inline=False)
+    sched = [g for g in EXTRAS.daily.get("games", []) if g.get("status") == "pending"] if EXTRAS.daily.get("day") == _day_info()[0] else []
+    e.add_field(name="🎮 Running now", value=(f"Gamblin: **{GAMBLIN.NAME if GAMBLIN else 'nothing'}** · scheduled games left today: **{len(sched)}**\n"
+                                              f"Present Drops: **{len(EXTRAS.drops)}** · bonus events: **{len(EXTRAS.bonus_events)}** · lottery tickets today: **{POINTS.tickets_sold(_day_info()[0])}**\n"
+                                              f"Players: **{len(POINTS.balance):,}** · frozen: **{len(POINTS.frozen)}** · redeem codes: **{len(EXTRAS.all_codes())}** · limited shop items: **{len(EXTRAS.limited)}**"), inline=False)
+    def flag(ok: bool, name: str) -> str:
+        return f"{'✅' if ok else '⚠️'} {name}"
+    e.add_field(name="⚙️ Settings", value=" · ".join([flag(bool(ALLOWED_GUILD_ID), "ALLOWED_GUILD_ID"), flag(bool(MANAGER_ROLE_ID), "MANAGER_ROLE_ID"), flag(bool(LOG_CHANNEL_ID), "LOG_CHANNEL_ID"),
+                                                       flag(bool(GAMBLIN_CHANNEL_ID), "GAMBLIN_CHANNEL_ID"), flag(bool(RESET_ANNOUNCE_CHANNEL_ID), "RESET_ANNOUNCE_CHANNEL_ID"),
+                                                       flag(bool(GROQ_API_KEY), "GROQ_API_KEY (/ask)")]), inline=False)
+    return e
 
 
 # ---------------------------------------------------------------------------
@@ -11209,7 +12009,7 @@ _ONLY_TARGET_RE = re.compile(rf"^\?\w+\s+{_MGR_TARGET}\s*$", re.I)
 _MGR_WORDS = {"?give", "?set", "?undo", "?check", "?balances", "?resetspins", "?snapshot", "?mhelp", "?mmhelp",
               "?resetleaderboard", "?resetleaderbord", "?freeze", "?unfreeze", "?frozen", "?backup",
               "?restore", "?announce", "?resetpreview", "?giveitem", "?takeitem",
-              "?newplayertag", "?getplayertag", "?preview", "?presentdrop", "?bonus", "?addredeem", "?removeredeem", "?redeems", "?customid", "?limitedshop"}
+              "?newplayertag", "?getplayertag", "?preview", "?presentdrop", "?bonus", "?economy", "?status", "?addredeem", "?removeredeem", "?redeems", "?customid", "?limitedshop"}
 # The ONLY text commands a member who has just MILO_ROLE_ID may use (plus "?gamblin schedule list", handled in
 # _handle_gamblin_command). Everything else needs MANAGER_ROLE_ID. This is checked in the handlers, not just hidden in help.
 _LIMITED_WORDS = {"?announce", "?snapshot", "?check", "?balances", "?mmhelp"}
@@ -11825,6 +12625,7 @@ async def _handle_manager_command(message: discord.Message, word: str) -> bool:
             + f"• {len(data['balance'])} balances ({pfmt(sum(data['balance'].values()))} in the file vs {sum(POINTS.balance.values()):,} now)\n"
             f"• {len(data['earned'])} leaderboard totals, {len(data['jackpot'])} jackpot counters, {len(data['daily'])} daily streaks, "
             f"{len(data['stats'])} Gamblin records, {len(data['frozen'])} frozen, {len(data['shop'])} shop inventories\n"
+            + _extras_summary(data) +
             "Only people **in the file** are changed (everyone else is left alone); the frozen list is set to match the file exactly.\n"
             "This overwrites current numbers and can't be undone — run `?backup` first if you're unsure.",
             view=view, allowed_mentions=discord.AllowedMentions.none(),
@@ -11856,6 +12657,17 @@ async def _handle_manager_command(message: discord.Message, word: str) -> bool:
             await reply(f"ℹ️ {member.display_name} doesn't own that design.")
             return
         await log_event(f"🛍️ `{word}` by <@{mgr.id}>: <@{member.id}> — {item_label_text} (`{item}`)")
+        return
+
+    # ---- ?economy / ?status: reports for the manager ----
+    if word == "?economy":
+        if not (POINTS.ready and EXTRAS.ready):
+            await reply("❌ Points haven't loaded from the database yet — try again in a minute.")
+            return
+        await message.channel.send(embed=_economy_embed(), delete_after=300, allowed_mentions=discord.AllowedMentions.none())
+        return
+    if word == "?status":
+        await message.channel.send(embed=await _status_embed(), delete_after=300, allowed_mentions=discord.AllowedMentions.none())
         return
 
     # ---- ?bonus start "Name" daily +20 slots +5 lottery +200 [hours N | days N | until DATE] [ping] [silent] | stop [id|all] | list ----
@@ -12154,9 +12966,12 @@ async def _handle_manager_command(message: discord.Message, word: str) -> bool:
             "`?addredeem CODE +50,daily_christmas,slots_christmas [expires:2026-12-31]` — rewards are Yarns amounts and/or IDs; all are checked first\n"
             "`?removeredeem CODE` — delete a custom code · `?redeems` — list codes and how often each was used\n"
             "Permanent defaults: `MILO_GIFTS` (+50), `MILO_TAG` (Zealous tag)"))
-        e.add_field(name="🕰️ Limited shop & IDs", inline=False, value=(
+        e.add_field(name="🎉 Events & reports", inline=False, value=(
             "`?presentdrop <points> <minutes> [theme] [ping] [message]` — a time-limited gift everybody can grab once (themes: christmas, newyear, birthday, halloween, valentine, easter, party, gift) · `?presentdrop list` · `?presentdrop end [id]`\n"
             "`?bonus start \"Name\" daily +20 slots +5 lottery +200 [hours N|days N|until DATE]` — extra rewards for an event (daily reward, free slots spins, lottery pot) · `?bonus list` · `?bonus stop [id|all]`\n"
+            "`?status` — is Milo healthy? (database, last save, unsaved changes, running events, uptime, version) \n"
+            "`?economy` — where the points came from and went (and a shop price check)"))
+        e.add_field(name="🕰️ Limited shop & IDs", inline=False, value=(
             "`?preview item_id` — see any design on yourself (even seasonal ones not in the shop), nothing is bought\n"
             "`?customid` — every design / inspect card / tag / 777-style ID, including seasonal and unlisted ones\n"
             "`?limitedshop add <item_id> <price> <start> <end>` — e.g. `add slots_christmas 250 2026-12-01 2026-12-31`\n"

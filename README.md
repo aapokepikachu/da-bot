@@ -4,12 +4,12 @@ A single-server, **cat-themed** Discord bot written in **Python 3.12+** with **d
 
 ## What it does
 
-- **52 slash commands** across group management, cat-themed fun, games, points, shop and profile, party/social, AI, lookups and utility (Section 6).
-- **A points economy** (this server calls the currency *Yarns*): `/slots` with 25 free spins a day, `/daily` with streak insurance, `/pay`, a one-winner `/lottery`, and a seasonal `/leaderboard` (Sections 7–10).
-- **Gamblin:** button-only betting events: Slots, Blackjack, Duck Race, Roulette, Crash, Lucky Dice and Higher or Lower, started by a manager or by the daily schedule (Sections 14–18).
+- **53 slash commands** across group management, cat-themed fun, games, points, shop and profile, party/social, AI, lookups and utility (Section 6).
+- **A points economy** (this server calls the currency *Yarns*): `/slots` with 25 free spins a day, `/daily` with streak insurance, daily and weekly **`/quest`s**, `/pay`, a one-winner `/lottery`, and a seasonal `/leaderboard` (Sections 7–10).
+- **Gamblin:** button-only betting events: Slots, Blackjack (with **split**), Duck Race, Roulette, Crash, Lucky Dice and Higher or Lower, started by a manager or by the daily schedule (Sections 14–18).
 - **A cosmetic shop and profiles:** designs for Milo's messages, **Inspect Cards**, **Player tags**, `/inventory`, `/inspect`, `/customize`, redeem codes and a limited-time shop (Sections 11–12).
 - **Events:** the **Present Drop** (a themed, time-limited gift for everybody), **bonus events** (a manager switches extra daily points, free spins and lottery pot on and off), scheduled daily games and the midnight "everything has reset" post (Sections 19–21).
-- **A hidden manager toolbox** of `?` commands: points, items, tags, backups, drops and more (Sections 22–23).
+- **A hidden manager toolbox** of `?` commands: points, items, tags, `?status` and `?economy` reports, full backups, drops, bonus events and more (Sections 22–23).
 - **Utility and fun:** a persistent ✔️ Interested button on `/join`, self-assign roles, a welcome message, `/ask` (AI, via Groq) with thinking buttons, and many commands that use free, keyless public APIs with graceful fallbacks (Sections 24–28).
 - **Safe by default:** secrets stay in environment variables, never in code; points are virtual only.
 
@@ -312,6 +312,7 @@ Set these in `.env` locally or in Render's Environment tab. `.env.example` has a
 | `/daily` | Claim free points once a day. Day 1 gives 15 and each consecutive day adds 5 (up to day 7), and **every 7th day in a row adds a +50 bonus**. Miss a day and you are offered **streak insurance**. Works out to roughly 37 points a day for a perfect streak (Section 8). |
 | `/pay @user amount` | Send some of your points to another member. You confirm first. A **5% fee is burned** on every payment (rounded up, at least 1), so you pay the amount plus the fee and they get the full amount. There's also a **daily limit of 200 points sent** per person (`PAY_DAILY_CAP`, the fee doesn't count towards it). Not allowed to yourself, to bots, to or from frozen people, or while a Gamblin game runs. |
 | `/shop` | **Buy designs** with your points in 7 independent categories (spin designs, daily cards, win cards, 777 announcements, **Inspect Cards**, **Player tags**), from 2,500 points. Seasonal items appear only during a limited-time listing. **Preview any of them for free before buying.** Cosmetic only (Section 11). |
+| `/quest` | Your **daily and weekly quests** with progress bars and a **Claim** button (Section 8). |
 | `/inventory` | Everything you own, by category. Pick an item and press **Equip** (or **Use default**, or **Preview**) without opening the shop. |
 | `/inspect [user]` | A profile card: balance, rank, lifetime earned, streak, Gamblin record, favourite game, equipped designs, your Player tag and past season ranks. Its look is your equipped Inspect Card. |
 | `/customize` | Shape your `/inspect` card in four pages: **Look** (colour, hex colour, divider, avatar), **Content** (parts shown, big number, favourite game), **Past ranks** (up to 3 old seasons) and **About me** (a short line and an emoji by your name). Saves the moment you pick. |
@@ -419,7 +420,34 @@ Keep the log channel private: backup files contain member IDs and point totals.
 Miss a day and `/daily` shows a private offer: the exact fee (`STREAK_INSURANCE_PERCENT`% of your current balance, rounded up, at least 1) and what you get. Nothing is charged unless you press **Restore**. **Start fresh** (or ignoring it) resets the streak with no charge. The fee is re-checked when you press the button; if your balance changed it shows the new fee instead of charging. Gaps longer than `STREAK_INSURANCE_MAX_MISSED_DAYS` can't be insured.
 
 ### The "what's left today" reminder
-After `/daily`, `/slots` or a `/lottery` purchase, Milo sends a small **private** message listing what you haven't done yet today (the daily reward, your free spins, a lottery ticket) and never lists the thing you just did. Each reminder is sent at most once a day per person and command, and if it can't be sent nothing else is affected. Nothing is stored.
+After `/daily`, `/slots` or a `/lottery` purchase, Milo sends a small **private** message listing what you haven't done yet today (the daily reward, your free spins, a lottery ticket) and never lists the thing you just did. It **always ends with a nudge to check `/quest`**, whatever else is left. Each reminder is sent at most once a day per person and command, and if it can't be sent nothing else is affected. Nothing is stored.
+
+### Quests (`/quest`)
+`/quest` shows your **daily** and **weekly** quests with progress bars. Progress counts automatically as you play; when a quest is finished, press **Claim** to collect its points (a private message, nobody else sees it).
+
+**Daily quests** (new ones at midnight `LIMIT_RESET_TZ`; the same list for everybody that day):
+| Quest | Reward |
+|---|---|
+| Spin the slots 10 times | +15 |
+| Buy a lottery ticket | +10 |
+| Claim your `/daily` reward | +10 |
+| **One pick from a pool of four** (the pick changes every day): win 3 slots spins · play any Gamblin game · win a Gamblin game · send a friend points with `/pay` | +10 to +25 |
+| **Up to two "Play today's <game>" quests**, taken from the Gamblin games Milo scheduled for today (missed games don't count; you must play a session of that game) | +20 each |
+
+Finish **every** daily quest and claim them all for a **+25 bonus**.
+
+**Weekly quests** (Monday to Sunday, `LIMIT_RESET_TZ`):
+| Quest | Reward |
+|---|---|
+| Spin the slots 150 times (all week) | +100 |
+| Claim `/daily` on 7 days | +100 |
+| Play 5 Gamblin games | +75 |
+
+Finish all three weekly quests for a **+150 bonus**.
+
+- **Paying:** a finished quest is paid once, when you press Claim (a double press can't pay twice). Quest rewards go to your balance only: they do **not** count towards the leaderboard's earned total. Frozen people can't claim.
+- **Saving:** progress is saved with the normal 5-minute save and claims are saved at once, in `milo:quests` (one small record per player). Old days and weeks are deleted automatically.
+- **Tuning:** the quests, goals and rewards are tables at the top of the quests section in `bot.py` (`QUEST_DAILY_BASE`, `QUEST_DAILY_POOL`, `QUEST_WEEKLY`, `QUEST_DAILY_BONUS`, `QUEST_WEEKLY_BONUS`, `QUEST_GAME_REWARD`).
 
 ## 9. Daily lottery (`/lottery`)
 
@@ -610,12 +638,22 @@ Start it with **`?gamblin`** and pick **🃏 Blackjack** (or type `?gamblin bj`)
 2. **Rounds** (`GAMBLIN_BJ_ROUNDS`, default 5), each against the dealer:
    - **Betting window** (30s): press **💰 Place bet**, pick a stake privately (fixed bets 5 / 10 / 20 / 30 / 40 / 50 / 70 / 100, All-in or Max, ✏️ Custom popup), confirm, 🔒 lock. Late joiners can sit down any round.
    - **Deal:** everyone's cards are public on the table message; the dealer shows one card.
-   - **Your move** (40s): press **🃏 My hand** for a private panel with **Hit**, **Stand** and **Double** (first two cards only). Idle players auto-stand. The round moves on as soon as everyone has finished.
+   - **Your move** (40s): press **🃏 My hand** for a private panel with **Hit**, **Stand**, **Double** (first two cards of a hand only) and **Split** (a pair on your first two cards). Idle players auto-stand. The round moves on as soon as everyone has finished.
    - **Dealer** reveals and draws to 17, then every bet is settled and shown on the table.
 3. After the last round (or if nobody bets for two rounds in a row) you get the final standings.
 
 ### Rules and payouts
-6 decks, fresh shoe every round. Dealer **stands on all 17s**. Win pays **1:1**, **blackjack pays 3:2** (rounded down), push returns your stake, bust loses. If the dealer has blackjack the round ends immediately (you can't double into it; your own blackjack pushes). **No split, insurance or surrender.** Bets use the same `GAMBLIN_MIN_BET` / `GAMBLIN_MAX_BET` as Gamblin. Doubling can go over the max bet (it just doubles your stake).
+6 decks, fresh shoe every round. Dealer **stands on all 17s**. Win pays **1:1**, **blackjack pays 3:2** (rounded down), push returns your stake, bust loses. If the dealer has blackjack the round ends immediately (you can't double into it; your own blackjack pushes). You can **split a pair once** per round (see below). **No insurance or surrender.** Bets use the same `GAMBLIN_MIN_BET` / `GAMBLIN_MAX_BET` as Gamblin. Doubling can go over the max bet (it just doubles your stake).
+
+### Splitting a pair
+- **When:** your first two cards are a pair (two cards of the same value, so a King and a Queen count), you have **not** split this round, and you have enough free points to cover a second bet of the same size. The **✂️ Split** button only appears when all of that is true.
+- **What happens:** the pair becomes **two hands**, each with the original bet and one new card. You play **Hand 1 first**, then Hand 2; Hit, Stand and Double go to the hand marked ▶. The table message shows both hands under your name.
+- **Split aces** get **one card each** and then stand, as at a real table.
+- **A 21 after a split is just 21**, not a blackjack: it pays 1:1 (not 3:2) and pushes a dealer 21.
+- **Double after split** is allowed on a hand's first two cards (if you can cover it).
+- **No re-split:** one split per round, so at most two hands.
+- **Settling:** every hand is settled on its own against the dealer, so you can win one hand and lose the other. A dealer blackjack beats both (a split hand is never a blackjack).
+- Both bets are held (not deducted) until the hands settle, like every Gamblin stake.
 
 ### Leaderboard
 Your **positive session profit is added to your all-time "total earned"** when the game ends (even if it's stopped early). Same rule as every Gamblin game (see Section 14).
@@ -830,6 +868,19 @@ If neither role is configured `?send` is disabled; if `MANAGER_ROLE_ID` isn't se
 | `?addredeem` · `?removeredeem` · `?redeems` | Custom redeem codes (Section 12). |
 | `?limitedshop add\|price\|time\|remove\|list` | Time-limited shop listings (Section 12). |
 
+### Reports
+| Command | What it does |
+|---|---|
+| `?status` | One message to check that Milo is healthy: version, uptime, whether **Upstash answers** (and how fast), points and extras loaded, **when the last save happened** and how much is **still unsaved**, what is running now (Gamblin game, scheduled games left today, Present Drops, bonus events, lottery tickets), player / frozen / code counts, and which settings are filled in (a ⚠️ just means that feature is off). Use it after every deploy and when something feels wrong. |
+| `?economy` | Where the points came from and where they went (see below). |
+
+**Reading `?economy`.** Milo keeps a ledger of every point **created** and **removed**, by category, in `milo:economy` (all-time totals plus the last 15 days). The report shows the points **in circulation** (all balances), how many are held in the lottery pot, and for each side the all-time total, the **last 7 days** and **today**:
+- **Created:** slots wins, `/daily` rewards, bonus events, Present Drops, redeem codes, quests, Gamblin wins, lottery prizes and refunds, manager grants.
+- **Removed:** shop purchases, bonus spin packs, `/pay` fees (burned), streak insurance, lottery tickets, Gamblin losses, manager removals.
+- **Net** (created minus removed) for all tracked time, 7 days and today. Gambling and the lottery mostly move points between players, so only part of the net is new money.
+- **Is the shop priced right?** It counts the players who claimed `/daily` in the last 7 days, works out how much each creates and keeps per day, and shows how many days of average saving the cheapest, a middle and the most expensive shop item cost. If the cheapest design takes weeks, lower `SHOP_PRICE_PERCENT`; if everything takes a day or two, raise it.
+- **Limits:** the ledger starts empty on the day you deploy it (the report says since when), and points changed by `?restore` or by `?set` are only counted as manager changes. It is a guide, not an accounting audit.
+
 **What these change:** balances only. `?give` / `?set` never touch the all-time "total earned", so the top-earners board stays fair. Changes are saved with the normal 5-minute autosave (or instantly with `?updateDB`). The points commands are blocked while Gamblin is running so held bets can't be disturbed.
 
 ## 23. Log channel, backups and the safety net
@@ -845,9 +896,11 @@ Make a private staff channel, give Milo **Send Messages + Embed Links** there, a
 Cost: the log channel uses **0 Upstash commands** — it's all from memory.
 
 ### Backups and the safety net
-- **`?backup`** posts a backup file (balances, earned, 777 counters, streaks, Gamblin stats, frozen list, shop ownership **including custom tags**) to the log channel. Milo also posts one **every night** next to the points snapshot. Needs `LOG_CHANNEL_ID`.
+- **`?backup`** posts a backup file to the log channel. It holds the points data (balances, earned, 777 counters, streaks, Gamblin stats, frozen list, shop ownership **including custom tags**) **and** the extras: redeem codes and who used them, the limited shop, the leaderboard season and its history, the daily game schedule, profile options (favourite game, colour, about me ...), slot packs, quests, the economy ledger, **running Present Drops and bonus events**, and the **lottery pot and tickets**. Milo also posts one **every night** next to the points snapshot. Needs `LOG_CHANNEL_ID`.
 - **`?restore`**: attach a backup file to your `?restore` message. Milo checks the file, shows what's in it and asks you to confirm, then sets those numbers, saves immediately and logs it. Only people *in the file* are changed; the frozen list is set to match. Blocked while a Gamblin game runs. Run `?backup` first if you're unsure.
-- **Not in the backup:** redeem codes, seasons, the limited shop, profile options (`milo:profile:*`), slot packs, lottery tickets, running drops and running bonus events.
+- **What `?restore` does with the extras** (the confirmation message lists them): redeem codes, limited-shop items, profile options, quest records, still-running drops and bonus events are **added or overwritten**, so nothing newer is deleted; redeem-history is **merged**; the **season, its history, today's game schedule and today's slot packs are replaced** by the file's; the economy counters **only go up**; lottery tickets in the file are added (others are kept) and the pot is set to the file's. A drop or bonus event that already ended is **not** brought back.
+- **Older backups** (made before the extras existed) still restore: the points data is restored and the extras are left as they are, and the confirmation says so.
+- A damaged file is refused before anything changes, and a database error during the restore is reported instead of hidden.
 
 In order of how often you'll need them:
 1. **Mistake with `?give`/`?set`?** `?undo`.
@@ -1036,6 +1089,8 @@ Everything persistent lives in **one Upstash Redis** (no second database, no SQL
 | `milo:slots:packs` | string | bonus spins bought today |
 | `milo:drops` / `milo:drop:claimed:<id>` | hash / set | a **running** Present Drop and who claimed it (both deleted when it ends) |
 | `milo:bonusevents` | hash | **running** bonus events (deleted one by one as they end) |
+| `milo:economy` | hash | the economy ledger: `a\|in\|<category>` all-time and `d\|<day>\|in\|<category>` per day (days older than 15 are deleted) |
+| `milo:quests` | hash | each player's quest progress for today and this week (old ones are deleted) |
 | 🧠/🔮 limit counters | strings | the thinking-button daily limits |
 
 Designs themselves (the catalog) live in `bot.py` under `CATALOG`; players only own **IDs**, so editing a design updates it for every owner. The Upstash code follows Upstash's documented REST format and is tested against a simulated server, but has not been tried against a real database: after adding the variables, check the first startup log, run `?updateDB` and look for `milo:points:*` keys in Upstash's Data Browser.
@@ -1205,7 +1260,29 @@ The suite (`tests/test_milo.py`) covers the economy, the shop and catalog, Inspe
 - [ ] `/daily`, then check the private "still on today's list" message appears once.
 - [ ] `?presentdrop 10 2 christmas Hello!`: several people claim once each; after 2 minutes the button is disabled and the totals show; `?presentdrop list` is then empty. Redeploy mid-drop and confirm it still closes on time.
 - [ ] A Gamblin bet panel shows 5 / 10 / 20 / 30 / 40 / 50 / 70 / 100 (no percentages).
+- [ ] `/quest`: spin 10 times, press **Claim** and confirm +15 arrives; claim again and see "Nothing to claim"; check the weekly bars grew too.
+- [ ] Blackjack: when you are dealt a pair, **✂️ Split** appears; both hands show on the table, Hit/Stand go to the ▶ hand, and both are settled separately.
+- [ ] `?economy` shows numbers after some play; `?status` shows ✅ for the database.
+- [ ] `?backup`: open the posted file and check it has `extras` and `lottery` blocks.
 - [ ] `?bonus start "Test" daily +20 slots +5 lottery +200 hours 1`: `/daily` pays 20 more (footer says so), `/slots` shows 5 more free spins, `/lottery` shows the bonus line; `?bonus list` shows it; `?bonus stop` ends it and the announcement is edited to "ended".
+
+### First 10 minutes after a deploy (smoke test)
+The automated tests can't see real Discord, so run this short list on the live server after **every** deploy that changed cards, menus or buttons. It takes about ten minutes and catches layout problems early. Use a second account (or a helper) for the steps that need another player.
+
+1. **`?status`** — the database line says ✅, both "loaded" flags are ✅, the version is the one you just shipped, and the Settings line shows ✅ for everything you use.
+2. **`?updateDB`** — it replies "Saved…". (If you redeployed, points were saved at shutdown; this just proves saving works.)
+3. **Slash commands** — type `/` and check the new ones are listed (`/quest`, `/inventory`, `/customize`…). Wait up to a minute or two if you didn't set `ALLOWED_GUILD_ID` (global commands sync slowly).
+4. **`/daily`** then **`/slots`** — the daily card shows, and a small private "still on today's list" message arrives and ends with the `/quest` line.
+5. **`/quest`** — daily and weekly lists show with bars. Spin 10 times, refresh, press **Claim**: the balance goes up and the button greys out.
+6. **`/shop` → Inspect Cards → 👀 Preview**, then `/inspect` with a card equipped (use `?giveitem @you card_high_roller`, then `/inventory`). Look at it on **mobile and desktop**: no raw `#` / `**` text, no empty boxes, the custom points emoji shows, the big number looks like a heading.
+7. **`/customize`** — open all four pages; change a colour, set a hex colour, hide a part, pick a past season, set About me; press **Preview my card** each time.
+8. **`?presentdrop 10 2 gift test`** in a test channel — a second account presses the button (gets +10), a second press says "already grabbed"; after 2 minutes the button reads **Closed** and is disabled; `?presentdrop list` is empty.
+9. **`?bonus start "Test" daily +5 hours 1`** — a second account's `/daily` shows "event bonus +5 included"; then `?bonus stop` and the announcement says ended.
+10. **Gamblin** (only if you changed games): `?gamblin bj`, join, bet, press **🃏 My hand**. With a pair, **✂️ Split** appears and both hands play. `?gamblin stop` when done.
+11. **`?backup`** — open the file: it must contain `"extras"` and `"lottery"`.
+12. **Redeploy once** with a drop or bonus event running: after Milo is back, `?status` shows a fresh uptime and the event is still listed and still ends on time. Check the log channel for the online notice.
+
+**If something looks wrong:** a card shows raw markdown → the Discord client is old (update it) or a design uses a code box; a button says "This interaction failed" → read the Render log for the traceback and check the custom_id prefix is handled in `on_interaction`; the database line is ❌ → check `UPSTASH_REDIS_REST_URL` / `UPSTASH_REDIS_REST_TOKEN` and Upstash's status; commands missing → see the sync notes in Section 3.
 
 ## 32. Limitations and assumptions
 
