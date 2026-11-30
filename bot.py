@@ -130,7 +130,7 @@ CAT_API_KEY = os.getenv("CAT_API_KEY", "").strip()
 GROQ_API_KEY = os.getenv("GROQ_API_KEY", "").strip()
 # When this process started, for the uptime line in /ping.
 START_TIME = time.time()
-BOT_VERSION = "v15"                                  # shown by ?status; bump it when you deliver a new zip
+BOT_VERSION = "v17"                                  # shown by ?status; bump it when you deliver a new zip
 
 # Optional: channels where /ask is allowed, as comma-separated channel IDs
 # (e.g. ASK_CHANNEL_IDS=111111111111111111,222222222222222222). Lets you keep
@@ -3009,6 +3009,7 @@ class PointsManager:
             self.earned[uid] = self.earned.get(uid, 0) + payout
             self._p_earn[uid] = self._p_earn.get(uid, 0) + payout
             EXTRAS.econ_add("in", "slots", payout)
+            EXTRAS.quest_progress(uid, "slots_won", payout)
         if paid and cost:
             EXTRAS.econ_add("out", "slots", cost)
         EXTRAS.quest_progress(uid, "spin")
@@ -3046,6 +3047,7 @@ class PointsManager:
         (no awaits), so it can't be repeated or half-applied."""
         self.add_balance(uid, -fee)
         EXTRAS.econ_add("out", "insurance", fee)
+        EXTRAS.quest_progress(uid, "spend", fee)
         self.claim_daily(uid, day, streak, reward)
 
     def add_balance(self, uid: int, delta: int) -> None:
@@ -3099,6 +3101,7 @@ class PointsManager:
         self.add_balance(uid, -cost)
         EXTRAS.econ_add("out", "lottery", cost)
         EXTRAS.quest_progress(uid, "ticket")
+        EXTRAS.quest_progress(uid, "spend", cost)
         mine = self.tickets.setdefault(day, {}).setdefault(uid, {})
         n = max(mine, default=-1) + 1
         mine[n] = tuple(picks)
@@ -3153,6 +3156,7 @@ class PointsManager:
         """Take the price, add the item, and equip it. Saved with the normal autosave."""
         self.add_balance(uid, -price)
         EXTRAS.econ_add("out", "shop", price)
+        EXTRAS.quest_progress(uid, "spend", price)
         self.grant_item(uid, item_id, equip=True)
 
     def grant_item(self, uid: int, item_id: str, equip: bool = False) -> None:
@@ -3766,6 +3770,8 @@ def _buy_pack(uid: int, day: str) -> None:
     bought = _packs_bought(uid, day)
     POINTS.add_balance(uid, -SLOTS_PACK_COST)
     EXTRAS.econ_add("out", "packs", SLOTS_PACK_COST)
+    EXTRAS.quest_progress(uid, "pack")
+    EXTRAS.quest_progress(uid, "spend", SLOTS_PACK_COST)
     EXTRAS.set_bought(uid, day, bought + SLOTS_PACK_SPINS)
 
 
@@ -5085,6 +5091,7 @@ class GamblinSession:
                 POINTS.record_session(p.uid, self.NAME, p.net, p.best_win, p.wagered)
                 kind = next((k for k, (_e, label, _c) in GAMBLIN_GAMES.items() if label == self.NAME), None)
                 EXTRAS.quest_progress(p.uid, "gamblin", kind=kind)
+                EXTRAS.quest_progress(p.uid, "gamblin_wagered", p.wagered)
                 if p.net > 0:
                     EXTRAS.quest_progress(p.uid, "gamblin_win")
 
@@ -9714,7 +9721,14 @@ class ExtraData:
 
     # ---- economy ledger ----------------------------------------------------------------------
     def econ_add(self, flow: str, cat: str, n: int) -> None:
-        """Count points created ('in') or removed ('out') under a category. Memory first; saved with HINCRBY at the next flush."""
+        """Count points created ('in') or removed ('out') under a category. Memory first; saved with HINCRBY at the next flush.
+        It is only bookkeeping, so it can never raise into the spin, bet or purchase that called it."""
+        try:
+            self._econ_add(flow, cat, n)
+        except Exception:
+            logger.exception("economy ledger bookkeeping failed (ignored)")
+
+    def _econ_add(self, flow: str, cat: str, n: int) -> None:
         n = int(n)
         if n <= 0 or cat not in (ECON_IN if flow == "in" else ECON_OUT):
             return
@@ -9784,10 +9798,19 @@ class ExtraData:
         return rec
 
     def quest_progress(self, uid: int, event: str, n: int = 1, kind: str | None = None) -> None:
-        """Count an action towards today's and this week's quests ('spin', 'spin_win', 'daily', 'ticket', 'pay', 'gamblin' + kind, 'gamblin_win')."""
+        """Count an action towards today's and this week's quests (events are listed above QUEST_DAILY_BASE). Quests are only a bonus
+        on top of the game, so this can never raise into the spin, bet, purchase or payment that called it."""
+        try:
+            self._quest_progress(uid, event, n, kind)
+        except Exception:
+            logger.exception("quest bookkeeping failed (ignored)")
+
+    def _quest_progress(self, uid: int, event: str, n: int, kind: str | None) -> None:
+        if n <= 0:
+            return
         day = _day_info()[0]
         rec = None
-        for scope, quests in (("d", _daily_quests(day)), ("w", _weekly_quests())):
+        for scope, quests in (("d", _daily_quests(day)), ("w", _weekly_quests(day))):
             for q in quests:
                 if q["event"] != event and not (kind and q["event"] == f"{event}:{kind}"):
                     continue
@@ -9803,7 +9826,7 @@ class ExtraData:
         day = _day_info()[0]
         rec = self._quest_rec(uid, day) if uid in self.quests else {"dp": {}, "dc": [], "wp": {}, "wc": []}
         out = {}
-        for scope, quests, bonus in (("d", _daily_quests(day), QUEST_DAILY_BONUS), ("w", _weekly_quests(), QUEST_WEEKLY_BONUS)):
+        for scope, quests, bonus in (("d", _daily_quests(day), _qr(QUEST_DAILY_BONUS)), ("w", _weekly_quests(day), _qr(QUEST_WEEKLY_BONUS))):
             prog, claimed = rec.get(scope + "p", {}), rec.get(scope + "c", [])
             rows = [dict(q, progress=min(q["goal"], prog.get(q["id"], 0)), claimed=q["id"] in claimed) for q in quests]
             out[scope] = {"rows": rows, "bonus": bonus, "bonus_claimed": bool(rec.get(scope + "b")),
@@ -9816,7 +9839,7 @@ class ExtraData:
         day = _day_info()[0]
         rec = self._quest_rec(uid, day)
         total, lines = 0, []
-        for scope, quests, bonus, label in (("d", _daily_quests(day), QUEST_DAILY_BONUS, "daily"), ("w", _weekly_quests(), QUEST_WEEKLY_BONUS, "weekly")):
+        for scope, quests, bonus, label in (("d", _daily_quests(day), _qr(QUEST_DAILY_BONUS), "daily"), ("w", _weekly_quests(day), _qr(QUEST_WEEKLY_BONUS), "weekly")):
             prog, claimed = rec[scope + "p"], rec[scope + "c"]
             for q in quests:
                 if prog.get(q["id"], 0) >= q["goal"] and q["id"] not in claimed:
@@ -10878,26 +10901,51 @@ ECON_OUT: dict[str, str] = {
 }
 ECON_KEEP_DAYS = 15                                    # per-day ledger entries older than this are deleted
 
+QUEST_REWARD_PERCENT = _env_int("QUEST_REWARD_PERCENT", 100)   # scales EVERY quest reward and bonus (50 = half, 200 = double)
 QUEST_DAILY_BONUS = 25                                 # extra for finishing every daily quest
-QUEST_WEEKLY_BONUS = 150                               # extra for finishing every weekly quest
+QUEST_WEEKLY_BONUS = 200                               # extra for finishing every weekly quest
 QUEST_GAME_REWARD = 20                                 # a quest "Play today's <game>"
-# (id, event, goal, reward, text). Events: spin, spin_win, daily, ticket, pay, gamblin, gamblin_win ("gamblin:<kind>" = one particular game).
+QUEST_DAILY_PICKS = 2                                  # how many quests are drawn from the pool each day
+# (id, event, goal, reward, text). Events (all counted from things that already happen, nothing here changes a game):
+#   spin, spin_win, slots_won (points won in slots), daily, ticket, pack (bonus spin pack), pay,
+#   spend (points paid in the shop / bonus packs / lottery tickets / streak insurance),
+#   gamblin, gamblin_win, gamblin_wagered (points staked in Gamblin), and "gamblin:<kind>" = one particular game.
 QUEST_DAILY_BASE = [
     ("q_spin", "spin", 10, 15, "Spin the slots {goal} times"),
     ("q_ticket", "ticket", 1, 10, "Buy a lottery ticket"),
     ("q_daily", "daily", 1, 10, "Claim your `/daily` reward"),
 ]
-QUEST_DAILY_POOL = [                                    # one of these is picked per day
+QUEST_DAILY_POOL = [                                    # QUEST_DAILY_PICKS different ones are picked per day (the same for everybody)
     ("q_win3", "spin_win", 3, 15, "Win {goal} slots spins"),
+    ("q_slotwin", "slots_won", 100, 15, "Win {goal} points from slots"),
     ("q_gamblin", "gamblin", 1, 20, "Play any Gamblin game"),
     ("q_gwin", "gamblin_win", 1, 25, "Win a Gamblin game"),
+    ("q_wager", "gamblin_wagered", 100, 20, "Bet {goal} points in Gamblin games"),
     ("q_pay", "pay", 1, 10, "Send a friend some points with `/pay`"),
+    ("q_pack", "pack", 1, 10, "Buy a bonus spin pack"),
+    ("q_spend", "spend", 50, 15, "Spend {goal} points (shop, packs, lottery)"),
 ]
-QUEST_WEEKLY = [
-    ("w_spin", "spin", 150, 100, "Spin the slots {goal} times"),
+QUEST_WEEKLY_BASE = [                                   # always there, every week
     ("w_daily", "daily", 7, 100, "Claim `/daily` on {goal} days"),
-    ("w_gamblin", "gamblin", 5, 75, "Play {goal} Gamblin games"),
 ]
+QUEST_WEEKLY_POOL = [                                   # QUEST_WEEKLY_PICKS different ones are drawn each week (the same for everybody), so every week looks different
+    ("w_spin", "spin", 150, 100, "Spin the slots {goal} times"),
+    ("w_gamblin", "gamblin", 5, 75, "Play {goal} Gamblin games"),
+    ("w_gwin", "gamblin_win", 3, 75, "Win {goal} Gamblin games"),
+    ("w_spend", "spend", 450, 60, "Spend {goal} points in total (shop, packs, lottery, insurance)"),
+    ("w_slotwin", "slots_won", 400, 60, "Win {goal} points from slots in total"),
+    ("w_wager", "gamblin_wagered", 500, 60, "Bet {goal} points in Gamblin games in total"),
+    ("w_spinwin", "spin_win", 30, 60, "Win {goal} slots spins"),
+    ("w_tickets", "ticket", 10, 40, "Buy {goal} lottery tickets"),
+    ("w_pay", "pay", 3, 40, "Send friends points with `/pay` {goal} times"),
+    ("w_packs", "pack", 3, 30, "Buy {goal} bonus spin packs"),
+]
+QUEST_WEEKLY_PICKS = 5
+
+
+def _qr(n: int) -> int:
+    """A quest reward after QUEST_REWARD_PERCENT."""
+    return max(1, round(n * QUEST_REWARD_PERCENT / 100))
 
 
 def _days_ago(day: str, n: int) -> str:
@@ -10914,14 +10962,14 @@ def _week_id(day: str) -> str:
 
 def _quest_dict(t: tuple) -> dict:
     qid, event, goal, reward, text = t
-    return {"id": qid, "event": event, "goal": goal, "reward": reward, "text": text.format(goal=goal)}
+    return {"id": qid, "event": event, "goal": goal, "reward": _qr(reward), "text": text.format(goal=f"{goal:,}")}
 
 
 def _daily_quests(day: str) -> list[dict]:
-    """Today's quests: the three standards, one pick from the pool (the same for everybody that day), and up to two
+    """Today's quests: the three standards, QUEST_DAILY_PICKS picks from the pool (the same for everybody that day), and up to two
     'play today's game' quests from the Gamblin games Milo scheduled for today."""
     quests = [_quest_dict(t) for t in QUEST_DAILY_BASE]
-    quests.append(_quest_dict(random.Random(day).choice(QUEST_DAILY_POOL)))
+    quests += [_quest_dict(t) for t in random.Random(day).sample(QUEST_DAILY_POOL, min(QUEST_DAILY_PICKS, len(QUEST_DAILY_POOL)))]
     if EXTRAS.daily.get("day") == day:
         seen: list[str] = []
         for g in sorted(EXTRAS.daily.get("games", []), key=lambda x: x.get("ts", 0)):
@@ -10930,12 +10978,17 @@ def _daily_quests(day: str) -> list[dict]:
                 seen.append(kind)
         for kind in seen[:2]:
             emoji, name, _ = GAMBLIN_GAMES[kind]
-            quests.append({"id": f"q_g_{kind}", "event": f"gamblin:{kind}", "goal": 1, "reward": QUEST_GAME_REWARD, "text": f"Play today's {emoji} {name} game"})
+            quests.append({"id": f"q_g_{kind}", "event": f"gamblin:{kind}", "goal": 1, "reward": _qr(QUEST_GAME_REWARD), "text": f"Play today's {emoji} {name} game"})
     return quests
 
 
-def _weekly_quests() -> list[dict]:
-    return [_quest_dict(t) for t in QUEST_WEEKLY]
+def _weekly_quests(day: str | None = None) -> list[dict]:
+    """This week's quests: the standing one plus QUEST_WEEKLY_PICKS drawn from the pool. The draw is seeded by the ISO week, so it is
+    the same all week for everybody and different next week."""
+    week = _week_id(day or _day_info()[0])
+    quests = [_quest_dict(t) for t in QUEST_WEEKLY_BASE]
+    quests += [_quest_dict(t) for t in random.Random("weekly-" + week).sample(QUEST_WEEKLY_POOL, min(QUEST_WEEKLY_PICKS, len(QUEST_WEEKLY_POOL)))]
+    return quests
 
 
 def _clean_quest_record(raw) -> dict | None:
@@ -10995,7 +11048,15 @@ def _quest_embed(uid: int) -> discord.Embed:
             tail = " · claimed" if r["claimed"] else (" · **ready!**" if r["progress"] >= r["goal"] else "")
             lines.append(f"{icon} {r['text']}\n　{_quest_bar(r['progress'], r['goal'])} {r['progress']:,}/{r['goal']:,} · +{pfmt(r['reward'])}{tail}")
         lines.append(f"{'✅' if sc['bonus_claimed'] else '🏆'} Finish them all: **+{pfmt(sc['bonus'])}**" + (" · claimed" if sc["bonus_claimed"] else ""))
-        e.add_field(name=titles[scope], value="\n".join(lines)[:1020], inline=False)
+        chunks, cur = [], ""
+        for line in lines:                                              # a field holds 1,024 characters: continue in a second field rather than cut a quest off
+            if cur and len(cur) + len(line) + 1 > 980:
+                chunks.append(cur)
+                cur = ""
+            cur = f"{cur}\n{line}" if cur else line
+        chunks.append(cur)
+        for i, chunk in enumerate(chunks):
+            e.add_field(name=titles[scope] if i == 0 else "\u200b", value=chunk[:1020], inline=False)
     return e
 
 

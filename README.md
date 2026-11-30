@@ -207,6 +207,7 @@ Set these in `.env` locally or in Render's Environment tab. `.env.example` has a
 | `SLOTS_JACKPOT_PITY_AT` | Optional | The spin number (since your last 777) that is guaranteed to be a 777. Default `200`. |
 | `DAILY_BASE` / `DAILY_STREAK_BONUS` / `DAILY_STREAK_CAP` / `DAILY_WEEK_BONUS` | Optional | `/daily`: day-1 reward (default `15`), extra per streak day (`5`), streak days that count (`7`), and the bonus on every 7th day (`50`). |
 | `STREAK_INSURANCE_PERCENT` / `STREAK_INSURANCE_MAX_MISSED_DAYS` | Optional | Fee to restore a broken `/daily` streak, as a percent of the current balance (default `5`; `0` turns it off), and the most missed days that can be insured (default `7`). |
+| `QUEST_REWARD_PERCENT` | Optional | Scales every `/quest` reward and bonus (default `100`; `50` = half, `200` = double). See Section 8. |
 | `PAY_FEE_PERCENT` | Optional | The fee on every `/pay`, in percent, burned (default `5`; `0` turns it off; max 50). |
 | `PAY_DAILY_CAP` | Optional | Most points one person can `/pay` per day. Default `200`. |
 | `LEADERBOARD_MIN_POINTS` | Optional | Points a person must have *earned this season* to appear on `/leaderboard`. Default `1000`. |
@@ -425,29 +426,44 @@ After `/daily`, `/slots` or a `/lottery` purchase, Milo sends a small **private*
 ### Quests (`/quest`)
 `/quest` shows your **daily** and **weekly** quests with progress bars. Progress counts automatically as you play; when a quest is finished, press **Claim** to collect its points (a private message, nobody else sees it).
 
-**Daily quests** (new ones at midnight `LIMIT_RESET_TZ`; the same list for everybody that day):
+**Daily quests** (new ones at midnight `LIMIT_RESET_TZ`; the same list for everybody that day). Normally 5 quests, up to 7 on days with scheduled Gamblin games:
 | Quest | Reward |
 |---|---|
 | Spin the slots 10 times | +15 |
 | Buy a lottery ticket | +10 |
 | Claim your `/daily` reward | +10 |
-| **One pick from a pool of four** (the pick changes every day): win 3 slots spins · play any Gamblin game · win a Gamblin game · send a friend points with `/pay` | +10 to +25 |
+| **Two different quests drawn from a pool of eight** (the draw changes every day): win 3 slots spins (+15) · win 100 points from slots (+15) · play any Gamblin game (+20) · win a Gamblin game (+25) · bet 100 points in Gamblin games (+20) · send a friend points with `/pay` (+10) · buy a bonus spin pack (+10) · spend 50 points on the shop, packs or lottery (+15) | +10 to +25 each |
 | **Up to two "Play today's <game>" quests**, taken from the Gamblin games Milo scheduled for today (missed games don't count; you must play a session of that game) | +20 each |
 
 Finish **every** daily quest and claim them all for a **+25 bonus**.
 
-**Weekly quests** (Monday to Sunday, `LIMIT_RESET_TZ`):
-| Quest | Reward |
-|---|---|
-| Spin the slots 150 times (all week) | +100 |
-| Claim `/daily` on 7 days | +100 |
-| Play 5 Gamblin games | +75 |
+**Weekly quests** (Monday to Sunday, `LIMIT_RESET_TZ`). Every week has **6 quests**: the standing one plus **5 different ones drawn from a pool of ten**. The draw is the same for everybody all week and **changes every Monday**, so no two weeks look alike. Progress keeps counting even after a daily quest with the same name is done.
+| Quest | Reward | In the weekly draw? |
+|---|---|---|
+| Claim `/daily` on 7 days | +100 | **Every week** |
+| Spin the slots 150 times | +100 | pool |
+| Play 5 Gamblin games | +75 | pool |
+| Win 3 Gamblin games | +75 | pool |
+| **Spend 450 points in total** (shop, bonus spin packs, lottery tickets, streak insurance) | +60 | pool |
+| **Win 400 points from slots in total** (the wins of your spins added up) | +60 | pool |
+| **Bet 500 points in Gamblin games in total** (everything you stake, win or lose) | +60 | pool |
+| Win 30 slots spins | +60 | pool |
+| Buy 10 lottery tickets | +40 | pool |
+| Send friends points with `/pay` 3 times | +40 | pool |
+| Buy 3 bonus spin packs | +30 | pool |
 
-Finish all three weekly quests for a **+150 bonus**.
+Finish all six weekly quests for a **+200 bonus**.
+
+**What counts, exactly**
+- **Spending** is points you choose to pay for something: shop purchases, bonus spin packs, lottery tickets and streak insurance. `/pay` transfers and fees, manager changes and Gamblin losses are **not** spending.
+- **Slots winnings** is the total of what your `/slots` spins paid out (a spin that pays 0 adds nothing).
+- **Gamblin bets** is the total you staked in a Gamblin game, counted when that game ends (also when a manager stops it early).
+- The bar always stops at the goal, and the quest list for a day or a week is fixed by the date, so it never changes while you play.
 
 - **Paying:** a finished quest is paid once, when you press Claim (a double press can't pay twice). Quest rewards go to your balance only: they do **not** count towards the leaderboard's earned total. Frozen people can't claim.
 - **Saving:** progress is saved with the normal 5-minute save and claims are saved at once, in `milo:quests` (one small record per player). Old days and weeks are deleted automatically.
-- **Tuning:** the quests, goals and rewards are tables at the top of the quests section in `bot.py` (`QUEST_DAILY_BASE`, `QUEST_DAILY_POOL`, `QUEST_WEEKLY`, `QUEST_DAILY_BONUS`, `QUEST_WEEKLY_BONUS`, `QUEST_GAME_REWARD`).
+- **Tuning:** set **`QUEST_REWARD_PERCENT`** (default `100`) to scale every quest reward and bonus at once (`50` = half, `200` = double; rewards never round below 1). Use `?economy` to see what quests add. The quests, goals and rewards themselves are tables at the top of the quests section in `bot.py` (`QUEST_DAILY_BASE`, `QUEST_DAILY_POOL`, `QUEST_DAILY_PICKS`, `QUEST_WEEKLY_BASE`, `QUEST_WEEKLY_POOL`, `QUEST_WEEKLY_PICKS`, `QUEST_DAILY_BONUS`, `QUEST_WEEKLY_BONUS`, `QUEST_GAME_REWARD`); to add a quest, add one line to a pool.
+- **Safe by design:** quests only *read* things that already happen (a spin, a purchase, a finished game). The bookkeeping is wrapped so that **even a bug in it can never break a spin, a bet, a purchase or a payment**: the error is logged and the action goes through. Nothing in any game's rules, odds or payouts reads quest data.
 
 ## 9. Daily lottery (`/lottery`)
 
