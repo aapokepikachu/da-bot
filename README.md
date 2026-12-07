@@ -396,6 +396,14 @@ Points are **virtual only** — they can't be bought or cashed out. Keep it that
 
 > You get **25 free spins a day** (they reset at midnight IST). Match all three symbols to win points — 7️⃣ pays the most. After your free spins you can buy up to 10 bonus spins for 5 points each. If you go a long time without winning, Milo gives you a small guaranteed win. Check `/points` for your balance and `/leaderboard` for the top 10 — earn 1,000 points in total to get on it. Points are just for fun.
 
+### Spin all: how the results are shown
+Pressing **Spin all N** takes every spin that is ready (up to 60) in one go and posts the result in the channel, in the **spin-all design** you equipped (Classic, Receipt Roll, Scoreboard or Galaxy Grid).
+- **20 spins per message.** 50 spins arrive as three messages (20 + 20 + 10), one second apart so Discord's rate limits are respected. Fewer than 20 spins is one message that looks exactly as it always did.
+- **The last message has everything else:** the totals (wins, total won, best spin) and a **Highlights** list with every win and its spin number and reels, for example `spin #3 · 🍒 🍒 🍒 · triple cherries · +4`. **777s come first** (💥 JACKPOT) and pity wins are marked. These used to be separate follow-up messages; they are now part of the final result.
+- **Nothing is cut off.** Each message is checked against Discord's size limits (emoji count as two characters) and the pages get smaller if a design would otherwise be too long. Every spin is listed exactly once.
+- **If Discord has a problem:** each message is sent on its own, temporary errors (network hiccups, Discord 5xx) are retried, and an embed Discord refuses is sent as plain text instead. If even that fails, the totals and your wins are shown in your private `/slots` panel. The points are applied **before** anything is posted, so a posting problem can never lose them.
+- **777s** are still announced in `RESET_ANNOUNCE_CHANNEL_ID` in your 777 design, and now also appear at the top of Highlights in the channel you spun in.
+
 *How points are saved, and how to redeploy safely: Section 29.*
 
 ## 8. Daily rewards, paying friends, stats, and safety tools
@@ -1278,6 +1286,7 @@ The suite (`tests/test_milo.py`) covers the economy, the shop and catalog, Inspe
 - [ ] A Gamblin bet panel shows 5 / 10 / 20 / 30 / 40 / 50 / 70 / 100 (no percentages).
 - [ ] `/quest`: spin 10 times, press **Claim** and confirm +15 arrives; claim again and see "Nothing to claim"; check the weekly bars grew too.
 - [ ] Blackjack: when you are dealt a pair, **✂️ Split** appears; both hands show on the table, Hit/Stand go to the ▶ hand, and both are settled separately.
+- [ ] `/slots` → **Spin all** with 40 or more spins ready (use `?bonus start slots 25 silent` to get them): the result arrives as 2-3 messages of 20 spins, every spin number is there (none missing at the end), the last message has the totals and the **Highlights** list, and no separate "you won on spin #3" messages appear. Try it once in each spin-all design.
 - [ ] `?economy` shows numbers after some play; `?status` shows ✅ for the database.
 - [ ] `?backup`: open the posted file and check it has `extras` and `lottery` blocks.
 - [ ] `?bonus start "Test" daily +20 slots +5 lottery +200 hours 1`: `/daily` pays 20 more (footer says so), `/slots` shows 5 more free spins, `/lottery` shows the bonus line; `?bonus list` shows it; `?bonus stop` ends it and the announcement is edited to "ended".

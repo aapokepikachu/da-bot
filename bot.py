@@ -130,7 +130,7 @@ CAT_API_KEY = os.getenv("CAT_API_KEY", "").strip()
 GROQ_API_KEY = os.getenv("GROQ_API_KEY", "").strip()
 # When this process started, for the uptime line in /ping.
 START_TIME = time.time()
-BOT_VERSION = "v17"                                  # shown by ?status; bump it when you deliver a new zip
+BOT_VERSION = "v18"                                  # shown by ?status; bump it when you deliver a new zip
 
 # Optional: channels where /ask is allowed, as comma-separated channel IDs
 # (e.g. ASK_CHANNEL_IDS=111111111111111111,222222222222222222). Lets you keep
@@ -3917,58 +3917,150 @@ def _batch_spin(uid: int, day: str) -> list[dict]:
     return spins
 
 
-def _batch_embed(uid: int, day: str, spins: list[dict]) -> discord.Embed:
+BATCH_PAGE_SPINS = 20                    # spins shown per result message; a bigger batch continues in the next message
+_BATCH_PAGE_DELAY = 1.0                  # seconds between result messages (gentle on Discord's rate limits)
+_EMBED_SAFE_UNITS = 5400                 # Discord's limit for one embed is 6,000 (emoji count double); stay clearly below it
+_DESC_SAFE_UNITS = 3700                  # ... and 4,096 for the description
+
+
+def _batch_result_line(spins: list[dict]) -> str:
     total = sum(sp["payout"] for sp in spins)
     wins = [sp for sp in spins if sp["payout"]]
     best = max(spins, key=lambda sp: sp["payout"])
-    result = (f"**{len(wins)}** win{'s' if len(wins) != 1 else ''} · total **{pfmt(total)}**"
-              + (f" · best: spin {best['n']} (+{best['payout']})" if wins else " · no wins this time — better luck next spins!"))
+    return (f"**{len(wins)}** win{'s' if len(wins) != 1 else ''} · total **{pfmt(total)}**"
+            + (f" · best: spin {best['n']} (+{best['payout']})" if wins else " · no wins this time — better luck next spins!"))
+
+
+def _batch_highlights(spins: list[dict], limit: int = 980) -> str:
+    """Every win with its spin number (777s first). This used to be a string of separate messages; now it is part of the final result."""
+    jackpots, others = [], []
+    for sp in spins:
+        if not sp["payout"]:
+            continue
+        if sp["reels"] == [SLOT_JACKPOT] * 3:
+            note = f" 🎯 {SLOTS_JACKPOT_PITY_AT}-spin guarantee" if sp["pity"] == "jackpot" else ""
+            jackpots.append(f"💥 **JACKPOT!!!** spin #{sp['n']} · 7️⃣7️⃣7️⃣ · **+{sp['payout']:,}**{note}")
+        else:
+            others.append(f"🎉 spin #{sp['n']} · {' '.join(sp['reels'])} · triple {_SYMBOL_WORD.get(sp['reels'][0], sp['reels'][0])} · **+{sp['payout']:,}**"
+                          + (" 🍀 pity win" if sp["pity"] == "soft" else ""))
+    lines = jackpots + others
+    out, used = [], 0
+    for i, line in enumerate(lines):
+        if used + _u16(line) + 1 > limit:
+            out.append(f"…and {len(lines) - i} more win{'s' if len(lines) - i != 1 else ''} (see the spin list above)")
+            break
+        out.append(line)
+        used += _u16(line) + 1
+    return "\n".join(out)
+
+
+def _batch_footer(uid: int, day: str) -> str:
     free_used, _ = POINTS.used(uid, day)
     footer = (f"Balance: {pamt(POINTS.points(uid))} · Free spins left: {_free_spins() - free_used}/{_free_spins()} "
               f"· Bonus spins ready: {_bonus_banked(uid, day)}")
     to_jackpot = SLOTS_JACKPOT_PITY_AT - POINTS.jp_count(uid)
     if SLOTS_JACKPOT_PITY_AT and to_jackpot <= 25:
         footer += f" · 🎯 777 guaranteed in {to_jackpot} spin{'s' if to_jackpot != 1 else ''}"
-    return _render_batch(style_of(uid, "quick"), spins, result, footer)
+    return footer
 
 
-def _batch_win_messages(mention: str, spins: list[dict]) -> list[str]:
-    """The separate 'X won!' messages: every 777 gets its own, the first few other wins too,
-    and any extra wins are rolled into one message so a lucky batch can't flood the channel."""
-    msgs: list[str] = []
-    others: list[dict] = []
-    for sp in spins:
-        if not sp["payout"]:
-            continue
-        if sp["reels"] == [SLOT_JACKPOT] * 3:
-            note = f" (the {SLOTS_JACKPOT_PITY_AT}-spin guarantee!)" if sp["pity"] == "jackpot" else ""
-            msgs.append(f"💥 **JACKPOT!!!** {mention} hit **7️⃣7️⃣7️⃣** on spin #{sp['n']} and won **{pfmt(sp['payout'])}**{note} 🎉")
-        else:
-            others.append(sp)
-    singles, rest = others[:4], others[4:]
-    for sp in singles:
-        msgs.append(f"🎉 {mention} won **{pfmt(sp['payout'])}** on spin #{sp['n']}: {' '.join(sp['reels'])} "
-                    f"(triple {_SYMBOL_WORD.get(sp['reels'][0], sp['reels'][0])})"
-                    + (f"\n🍀 *Pity win! Milo felt bad after {SLOTS_PITY_AT - 1} misses.* {MILO_EMOJI}" if sp["pity"] == "soft" else ""))
-    if rest:
-        msgs.append(f"🎉 {mention} won on {len(rest)} more spins too: "
-                    + ", ".join(f"#{sp['n']} +{sp['payout']}" + (" 🍀 pity" if sp["pity"] == "soft" else "") for sp in rest) + f" (**{pfmt(sum(sp['payout'] for sp in rest))}** more)")
-    return msgs
+def _batch_pages_with_slices(uid: int, day: str, spins: list[dict]) -> list[tuple[discord.Embed, list[dict]]]:
+    """The result of a 'spin all' as one or more embeds (BATCH_PAGE_SPINS spins each), every one checked against Discord's size limits
+    (emoji count double). If a page would still be too big (long designs), the pages get smaller until they fit. Never cuts a spin off."""
+    style, result, highlights, footer = style_of(uid, "quick"), _batch_result_line(spins), _batch_highlights(spins), _batch_footer(uid, day)
+    built: list[tuple[discord.Embed, list[dict]]] = []
+    for per in dict.fromkeys((BATCH_PAGE_SPINS, 15, 10, 5, 1)):
+        chunks = [spins[i:i + per] for i in range(0, len(spins), per)]
+        built = [(_render_batch(style, chunk, result, footer, page=(i + 1, len(chunks), len(spins)), all_spins=spins, highlights=highlights), chunk)
+                 for i, chunk in enumerate(chunks)]
+        if all(_embed_units(e) <= _EMBED_SAFE_UNITS and _u16(e.description or "") <= _DESC_SAFE_UNITS for e, _ in built):
+            break
+    return built
 
 
-async def _send_batch(interaction: discord.Interaction, uid: int, day: str, spins: list[dict]) -> None:
-    """Post the one long result message, then the separate win messages. The spins are already
-    applied (in memory) before any of this, so a Discord hiccup can never lose points."""
+def _batch_pages(uid: int, day: str, spins: list[dict]) -> list[discord.Embed]:
+    return [e for e, _ in _batch_pages_with_slices(uid, day, spins)]
+
+
+def _batch_text_chunks(spins: list[dict], tail: str = "") -> list[str]:
+    """Plain-text version of the spin list in messages of at most ~1,800 units: the fallback when Discord refuses an embed."""
+    lines = [f"#{sp['n']:02d} {' '.join(sp['reels'])}" + (f" **+{sp['payout']}**" if sp["payout"] else "") + (" 🍀" if sp["pity"] == "soft" else "") for sp in spins]
+    if tail:
+        lines += ["", tail]
+    chunks, cur = [], ""
+    for line in lines:
+        if cur and _u16(cur) + _u16(line) + 1 > 1800:
+            chunks.append(cur)
+            cur = ""
+        cur = f"{cur}\n{line}" if cur else line
+    if cur:
+        chunks.append(cur)
+    return chunks
+
+
+def _batch_summary_text(spins: list[dict]) -> str:
+    """The totals and every win as plain text (short enough to sit in the private panel message)."""
+    return (_batch_result_line(spins) + "\n" + _batch_highlights(spins, 900))[:1500]
+
+
+async def _post_followup(interaction: discord.Interaction, *args, **kwargs) -> None:
+    """interaction.followup.send, tried up to 3 times when the problem looks temporary (a network hiccup, a Discord 5xx or a rate limit).
+    A message Discord REJECTS (4xx: too big, bad form) or a Cloudflare block is raised at once: sending it again would not help."""
+    last: Exception | None = None
+    for attempt in range(3):
+        try:
+            await interaction.followup.send(*args, **kwargs)
+            return
+        except discord.HTTPException as exc:
+            if _is_discord_block(exc) or (exc.status < 500 and exc.status != 429):
+                raise
+            last = exc
+        except (aiohttp.ClientError, asyncio.TimeoutError, OSError) as exc:
+            last = exc
+        await asyncio.sleep(1.5 * (attempt + 1))
+    assert last is not None
+    raise last
+
+
+async def _send_batch_text(interaction: discord.Interaction, spins: list[dict], all_spins: list[dict]) -> bool:
+    ok = True
+    for i, text in enumerate(_batch_text_chunks(spins, _batch_summary_text(all_spins))):
+        if i:
+            await asyncio.sleep(_BATCH_PAGE_DELAY)
+        try:
+            await _post_followup(interaction, text, allowed_mentions=discord.AllowedMentions.none())
+        except Exception as exc:
+            ok = False
+            if _is_discord_block(exc):
+                _note_discord_block("a batch spin")
+                break
+            logger.warning("Couldn't post a plain-text spin result either", exc_info=True)
+    return ok
+
+
+async def _send_batch(interaction: discord.Interaction, uid: int, day: str, spins: list[dict]) -> bool:
+    """Post the result of a 'spin all': one message per BATCH_PAGE_SPINS spins, the last one with the totals and every win. The spins are
+    already applied (in memory) before any of this, so a Discord hiccup can never lose points. Each message is sent on its own, so one
+    failure can't swallow the rest; if an embed is refused the spins are sent as plain text instead. Returns False if the player may
+    have missed something (the caller then puts a summary in the private panel)."""
     try:
-        await interaction.followup.send(embed=_batch_embed(uid, day, spins))
-        for text in _batch_win_messages(interaction.user.mention, spins):
-            await asyncio.sleep(0.7)                                  # gentle on Discord's rate limits
-            await interaction.followup.send(text, allowed_mentions=discord.AllowedMentions.none())
-    except discord.HTTPException as exc:
-        if _is_discord_block(exc):
-            _note_discord_block("a batch spin")
-        else:
-            logger.warning("Couldn't post a batch spin result (the points were still applied)", exc_info=True)
+        pages = _batch_pages_with_slices(uid, day, spins)
+    except Exception:                                                  # a bug in a design must never cost the player their result
+        logger.exception("Couldn't build the spin result embeds; sending plain text")
+        return await _send_batch_text(interaction, spins, spins)
+    for i, (embed, _chunk) in enumerate(pages):
+        if i:
+            await asyncio.sleep(_BATCH_PAGE_DELAY)
+        try:
+            await _post_followup(interaction, embed=embed)
+        except Exception as exc:
+            if _is_discord_block(exc):
+                _note_discord_block("a batch spin")
+                return False
+            logger.warning("Couldn't post spin result page %s/%s as an embed; sending the rest as plain text", i + 1, len(pages), exc_info=True)
+            rest = [sp for _e, chunk in pages[i:] for sp in chunk]
+            return await _send_batch_text(interaction, rest, spins)
+    return True
 
 
 def _slots_panel_text(uid: int, day: str, note: str = "") -> str:
@@ -4053,7 +4145,11 @@ class SlotsPanelView(discord.ui.View):
         spins = _batch_spin(self.owner_id, info["day"])
         content, view = self._after(f"⚡ Spun {len(spins)} times!")
         await interaction.response.edit_message(content=content, view=view)
-        await _send_batch(interaction, self.owner_id, info["day"], spins)
+        if not await _send_batch(interaction, self.owner_id, info["day"], spins):
+            try:                                                        # the public result may be missing: make sure the player still sees it, privately
+                await interaction.edit_original_response(content=f"{content}\n\n{_batch_summary_text(spins)}", view=view)
+            except Exception:
+                logger.warning("Couldn't show the spin summary in the private panel either", exc_info=True)
 
     async def _buy(self, interaction: discord.Interaction) -> None:
         day = _day_info()[0]
@@ -10433,33 +10529,70 @@ def _spin_mark(sp: dict) -> str:
     return ""
 
 
-def _render_batch(style: str, spins: list[dict], result: str, footer: str) -> discord.Embed:
-    total = sum(sp["payout"] for sp in spins)
-    wins = [sp for sp in spins if sp["payout"]]
+def _u16(text: str) -> int:
+    """Length the way Discord counts it for limits: emoji outside the basic plane (🍒 🎰 ✅ ...) count as TWO characters."""
+    return len(text.encode("utf-16-le")) // 2
+
+
+def _embed_units(e: discord.Embed) -> int:
+    total = _u16(e.title or "") + _u16(e.description or "") + _u16(e.footer.text or "") + _u16(e.author.name or "")
+    return total + sum(_u16(f.name) + _u16(f.value) for f in e.fields)
+
+
+def _clip_lines(lines: list[str], limit: int) -> list[str]:
+    """Keep whole lines while they fit in `limit` units (a safety net: the paging below should already keep every page small)."""
+    out, used = [], 0
+    for i, line in enumerate(lines):
+        if used + _u16(line) + 1 > limit:
+            out.append(f"… +{len(lines) - i} more")
+            break
+        out.append(line)
+        used += _u16(line) + 1
+    return out
+
+
+def _render_batch(style: str, spins: list[dict], result: str, footer: str,
+                  page: tuple[int, int, int] | None = None, all_spins: list[dict] | None = None, highlights: str = "") -> discord.Embed:
+    """One 'spin all' result message in the player's design. `page` = (this page, pages, total spins) when a big batch is split over
+    several messages; only the LAST page carries the totals ('Result') and the highlights (every win, with its spin number)."""
+    idx, pages, total_n = page if page else (1, 1, len(spins))
+    multi, final = pages > 1, idx == pages
+    src = all_spins if (final and all_spins) else spins                    # the last page shows the totals of the whole batch
+    total = sum(sp["payout"] for sp in src)
+    wins = [sp for sp in src if sp["payout"]]
     n = len(spins)
-    big = any(sp["payout"] >= SLOT_PAYOUTS[SLOT_JACKPOT] for sp in spins)
+    big = any(sp["payout"] >= SLOT_PAYOUTS[SLOT_JACKPOT] for sp in src)
+    span = f"spins {spins[0]['n']}–{spins[-1]['n']} of {total_n}"
     if style == "quick_receipt":
-        rows = [f"#{sp['n']:02d}  {' '.join(sp['reels'])}" + (f"  +{sp['payout']}" if sp["payout"] else "") + (" *" if sp["pity"] else "")
-                for sp in spins]
-        body = "═══ MILO SLOTS ═══\n" + "\n".join(rows) + f"\n──────────────────\nSPINS {n}   WINS {len(wins)}\nTOTAL +{total}\n═══════════════════"
+        rows = _clip_lines([f"#{sp['n']:02d}  {' '.join(sp['reels'])}" + (f"  +{sp['payout']}" if sp["payout"] else "") + (" *" if sp["pity"] else "")
+                            for sp in spins], 3200)
+        head = f"═══ MILO SLOTS {idx}/{pages} ═══" if multi else "═══ MILO SLOTS ═══"
+        tail = (f"──────────────────\nSPINS {len(src)}   WINS {len(wins)}\nTOTAL +{total}\n═══════════════════" if final
+                else "───── continued ─────")
+        body = head + "\n" + "\n".join(rows) + "\n" + tail
         if any(sp["pity"] for sp in spins):
             body += "\n* = pity win"
-        e = discord.Embed(title="🧾 Milo Slots receipt", description=f"```\n{body}\n```"[:4000], color=_rgb(235, 232, 210))
+        e = discord.Embed(title="🧾 Milo Slots receipt" + (f" ({idx}/{pages})" if multi else ""), description=f"```\n{body}\n```", color=_rgb(235, 232, 210))
     elif style == "quick_score":
-        rows = [f"{'🟩' if sp['payout'] else '⬛'} `{sp['n']:>2}` {' '.join(sp['reels'])}"
-                + (f" **+{sp['payout']}**" if sp["payout"] else "") + _spin_mark(sp) for sp in spins]
-        e = discord.Embed(title=f"📊 Scoreboard — {n} spins", description="\n".join(rows)[:4000], color=_rgb(0, 200, 150))
+        rows = _clip_lines([f"{'🟩' if sp['payout'] else '⬛'} `{sp['n']:>2}` {' '.join(sp['reels'])}"
+                            + (f" **+{sp['payout']}**" if sp["payout"] else "") + _spin_mark(sp) for sp in spins], 3600)
+        e = discord.Embed(title=f"📊 Scoreboard — {span if multi else f'{n} spins'}", description="\n".join(rows), color=_rgb(0, 200, 150))
     elif style == "quick_galaxy":
         cells = [(f"✨[{''.join(sp['reels'])}]✨" if sp["payout"] else f"[{''.join(sp['reels'])}]") + ("🍀" if sp["pity"] == "soft" else "🎯" if sp["pity"] == "jackpot" else "")
                  for sp in spins]
-        rows = [f"`{i + 1:02d}-{min(i + 3, n):02d}` " + "  ".join(cells[i:i + 3]) for i in range(0, n, 3)]
-        e = discord.Embed(title=f"🌌 Galaxy spin — {n} spins", description="\n".join(rows)[:4000], color=_rgb(120, 60, 220))
+        rows = _clip_lines([f"`{spins[i]['n']:02d}-{spins[min(i + 3, n) - 1]['n']:02d}` " + "  ".join(cells[i:i + 3]) for i in range(0, n, 3)], 3600)
+        e = discord.Embed(title=f"🌌 Galaxy spin — {span if multi else f'{n} spins'}", description="\n".join(rows), color=_rgb(120, 60, 220))
     else:
-        rows = [f"**{sp['n']}.** {' '.join(sp['reels'])}" + (f"  ✅ **+{sp['payout']}**" if sp["payout"] else "") + _spin_mark(sp) for sp in spins]
-        e = discord.Embed(title=f"🎰 Slots — {n} spins at once", description="\n".join(rows)[:4000],
+        rows = _clip_lines([f"**{sp['n']}.** {' '.join(sp['reels'])}" + (f"  ✅ **+{sp['payout']}**" if sp["payout"] else "") + _spin_mark(sp) for sp in spins], 3600)
+        e = discord.Embed(title=f"🎰 Slots — {span if multi else f'{n} spins at once'}", description="\n".join(rows),
                           color=discord.Color.gold() if big else (discord.Color.green() if wins else discord.Color.dark_grey()))
-    e.add_field(name="Result", value=result, inline=False)
-    e.set_footer(text=footer)
+    if final:
+        e.add_field(name="Result", value=result, inline=False)
+        if highlights:
+            e.add_field(name="Highlights", value=highlights[:1024], inline=False)
+        e.set_footer(text=footer)
+    else:
+        e.set_footer(text=f"Page {idx}/{pages} · the rest of your spins are in the next message")
     return e
 
 
