@@ -130,7 +130,7 @@ CAT_API_KEY = os.getenv("CAT_API_KEY", "").strip()
 GROQ_API_KEY = os.getenv("GROQ_API_KEY", "").strip()
 # When this process started, for the uptime line in /ping.
 START_TIME = time.time()
-BOT_VERSION = "v18"                                  # shown by ?status; bump it when you deliver a new zip
+BOT_VERSION = "v19"                                  # shown by ?status; bump it when you deliver a new zip
 
 # Optional: channels where /ask is allowed, as comma-separated channel IDs
 # (e.g. ASK_CHANNEL_IDS=111111111111111111,222222222222222222). Lets you keep
@@ -5185,7 +5185,8 @@ class GamblinSession:
                 POINTS.add_earned(p.uid, p.net)
             if p.played:
                 POINTS.record_session(p.uid, self.NAME, p.net, p.best_win, p.wagered)
-                kind = next((k for k, (_e, label, _c) in GAMBLIN_GAMES.items() if label == self.NAME), None)
+                found = _game_by_name(self.NAME)                                # by the session's own name (the Slots game calls itself "Gamblin")
+                kind = found[0] if found else None
                 EXTRAS.quest_progress(p.uid, "gamblin", kind=kind)
                 EXTRAS.quest_progress(p.uid, "gamblin_wagered", p.wagered)
                 if p.net > 0:
