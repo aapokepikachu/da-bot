@@ -130,7 +130,7 @@ CAT_API_KEY = os.getenv("CAT_API_KEY", "").strip()
 GROQ_API_KEY = os.getenv("GROQ_API_KEY", "").strip()
 # When this process started, for the uptime line in /ping.
 START_TIME = time.time()
-BOT_VERSION = "v7.4"                                 # shown by ?status; bump it when you deliver a new zip
+BOT_VERSION = "v7.5"                                 # shown by ?status; bump it when you deliver a new zip
 
 # Optional: channels where /ask is allowed, as comma-separated channel IDs
 # (e.g. ASK_CHANNEL_IDS=111111111111111111,222222222222222222). Lets you keep
@@ -8311,7 +8311,8 @@ def _clean_surprise(raw) -> dict | None:
               "dur": int(d.get("dur") or 86400), "phase": phase, "rec": ids("rec"), "voters": ids("voters"),
               "votes": {str(k): int(v) for k, v in votes.items() if str(k).isdigit() and str(v).isdigit()},
               "ch": int(d.get("ch") or 0), "msg": int(d.get("msg") or 0), "end": int(d.get("end") or 0), "reveal": int(d.get("reveal") or 0),
-              "hard": int(d.get("hard") or 0), "bonus": int(d.get("bonus") or 0), "right": ids("right"), "started": int(d.get("started") or 0)}
+              "hard": int(d.get("hard") or 0), "bonus": int(d.get("bonus") or 0), "right": ids("right"), "started": int(d.get("started") or 0),
+              "gap": max(0, int(d.get("gap") or 0)), "done": ids("done"), "open": bool(d.get("open", True))}
         if ev["amt"] < 1 or ev["by"] < 1 or ev["g"] < 1:
             return None
         return ev
@@ -10221,7 +10222,7 @@ class ExtraData:
         """ok | over | no (not allowed to vote) | used | error. One vote each; a vote is saved before it counts."""
         async with self._sg_lock:
             ev = self.surprise
-            if ev is None or ev["id"] != eid or ev["phase"] != "live" or time.time() >= ev["end"]:
+            if ev is None or ev["id"] != eid or ev["phase"] != "live" or not ev.get("open", True) or time.time() >= ev["end"]:
                 return "over"
             if voter not in ev["voters"]:
                 return "no"
@@ -13358,13 +13359,25 @@ SURPRISE_REVEAL_SECONDS = 400                                       # 6 min 40 s
 SURPRISE_DM_GAP = 2.0                                               # seconds between two DMs (Discord is strict about bulk DMs)
 SURPRISE_VOTE_HOURS = (1, 6, 12, 24, 48)
 SURPRISE_DEFAULT_HOURS = 24
-SURPRISE_MAX_DAYS_AHEAD = 60
+SURPRISE_MAX_DAYS_AHEAD = 370
 SV_PREFIX = "sv:"
 SURPRISE_THEMES: dict[str, dict] = {
-    "xmas": {"emoji": "🎅", "title": "A surprise from Santa!", "line": "The Santa has given you", "the": "the Santa", "giver": "Santa",
-             "color": 0xE74C3C, "aliases": ("christmas", "santa")},
-    "general": {"emoji": "🎁", "title": "A surprise for you!", "line": "The surprise giver gave you", "the": "the surprise giver",
-                "giver": "surprise giver", "color": 0x9B59B6, "aliases": ("normal", "gift", "surprise")},
+    # "line": how the gift is announced · "the"/"giver": how the giver is called · "date": (month, day) the wizard offers as start time
+    "xmas": {"emoji": "🎅", "name": "Christmas", "title": "A surprise from Santa!", "line": "The Santa has given you", "the": "the Santa", "giver": "Santa",
+             "color": 0xE74C3C, "aliases": ("christmas", "santa"), "date": (12, 25),
+             "default_text": "Ho ho ho! 🎅 Merry Christmas! A little surprise from Santa, enjoy!"},
+    "newyear": {"emoji": "🎆", "name": "New Year", "title": "A New Year surprise!", "line": "The New Year spirit has given you", "the": "the New Year spirit",
+                "giver": "New Year spirit", "color": 0xF1C40F, "aliases": ("new-year", "ny"), "date": (1, 1),
+                "default_text": "Happy New Year! 🎆 May this year bring you lots of joy. Enjoy this little surprise!"},
+    "birthday": {"emoji": "🎂", "name": "Birthday", "title": "A birthday surprise!", "line": "A birthday friend has given you", "the": "the birthday friend",
+                 "giver": "birthday friend", "color": 0xE91E63, "aliases": ("bday",), "date": None,
+                 "default_text": "🎂 Happy birthday! Here is a little surprise just for you. Enjoy!"},
+    "halloween": {"emoji": "🎃", "name": "Halloween", "title": "A spooky surprise!", "line": "The Pumpkin King has given you", "the": "the Pumpkin King",
+                  "giver": "Pumpkin King", "color": 0xE67E22, "aliases": ("spooky",), "date": (10, 31),
+                  "default_text": "👻 Boo! The Pumpkin King left you a spooky surprise. Enjoy!"},
+    "general": {"emoji": "🎁", "name": "General", "title": "A surprise for you!", "line": "The surprise giver gave you", "the": "the surprise giver",
+                "giver": "surprise giver", "color": 0x9B59B6, "aliases": ("normal", "gift", "surprise"), "date": None,
+                "default_text": "A little surprise just for you. Enjoy! 🎁"},
 }
 _SG_WORDS = {"?surprise", "?shelp", "?eventgive"}
 _sg_tasks: dict[str, asyncio.Task] = {}
@@ -13520,13 +13533,21 @@ def _sg_parse(arg: str) -> tuple[dict | None, str]:
 
 
 def _sg_recipients(guild, ev: dict) -> tuple[list[discord.Member], list[discord.Member]]:
-    """(people who get the gift, people left out for having too few points). Never the giver, bots or frozen players."""
+    """(people who get the gift, people left out for having too few points). The GIVER is on the list when it is 'everyone' (or when they
+    named themselves): they get the same message, so being the only one without a gift can't give them away. They pay only for the
+    others and need no minimum. Never bots or frozen players."""
+    giver = ev["by"]
     pool = [guild.get_member(u) for u in ev["uids"]] if ev["aud"] == "specific" else list(guild.members)
     ok, low = [], []
     for m in sorted((m for m in pool if m is not None), key=lambda x: x.id):
-        if m.bot or m.id == ev["by"] or m.id in POINTS.frozen:
+        if m.bot:
             continue
-        (ok if POINTS.points(m.id) >= SURPRISE_MIN_BALANCE else low).append(m)
+        if m.id == giver:
+            ok.append(m)
+        elif m.id in POINTS.frozen:
+            continue
+        else:
+            (ok if POINTS.points(m.id) >= SURPRISE_MIN_BALANCE else low).append(m)
     return ok, low
 
 
@@ -13679,29 +13700,39 @@ async def _sg_start(eid: str) -> None:
             return
         giver = ev["by"]
         ok, _low = _sg_recipients(guild, ev)
-        if not ok:
-            await _sg_cancel_start(ev, f"nobody has at least {pamt(SURPRISE_MIN_BALANCE)} right now.")
+        others = [m for m in ok if m.id != giver]                      # the giver may be on the list too, but pays only for the others
+        if not others:
+            await _sg_cancel_start(ev, f"nobody else has at least {pamt(SURPRISE_MIN_BALANCE)} right now.")
             return
-        cost = ev["amt"] * len(ok)
+        cost = ev["amt"] * len(others)
         if POINTS.points(giver) < cost:
-            await _sg_cancel_start(ev, f"it costs {pamt(cost)} ({pamt(ev['amt'])} × {len(ok)} people) and you have {pamt(POINTS.points(giver))}.")
+            await _sg_cancel_start(ev, f"it costs {pamt(cost)} ({pamt(ev['amt'])} × {len(others)} people) and you have {pamt(POINTS.points(giver))}.")
             return
-        voters = [m.id for m in ok if not (is_full_manager(m) or is_limited_manager(m))]
+        voters = [m.id for m in others if not (is_full_manager(m) or is_limited_manager(m))]
         find = ev["find"] and bool(voters)
+        gap = ev.get("gap", 0)
         now = int(time.time())
-        live = dict(ev, phase="live", find=find, rec=[m.id for m in ok], voters=voters if find else [], votes={}, started=now,
-                    bonus=_sg_bonus(ev["amt"]), end=(now + ev["dur"]) if find else 0, msg=0, ch=0, right=[],
-                    hard=(now + ev["dur"] + SURPRISE_REVEAL_SECONDS + 3600) if find else 0)
+        order = [m.id for m in ok]
+        if gap:
+            random.shuffle(order)                                      # a spread-out delivery must not follow any pattern
+        span = gap * (len(order) - 1) if gap else 0
+        live = dict(ev, phase="live", find=find, rec=order, voters=voters if find else [], votes={}, started=now, done=[], open=not gap,
+                    bonus=_sg_bonus(ev["amt"]), end=(now + ev["dur"]) if (find and not gap) else 0, msg=0, ch=0, right=[],
+                    hard=(now + span + ev["dur"] + SURPRISE_REVEAL_SECONDS + 3600) if find else 0)
         err = await EXTRAS.sg_save(live)
         if err:
             await _sg_cancel_start(ev, err + " Nothing was taken from you.")
             return
         POINTS.add_balance(giver, -cost)                              # a transfer: the same points move, none are created or destroyed
-        for m in ok:
-            POINTS.add_balance(m.id, ev["amt"])
+        if not gap:
+            for m in others:
+                POINTS.add_balance(m.id, ev["amt"])                   # (spread-out gifts are credited one by one in _sg_deliver)
         ev = live
-    await log_event(f"🎅 Surprise `{eid}` started by <@{ev['by']}>: **{pamt(ev['amt'])}** each to **{len(ok)}** people ({pamt(cost)} from the giver), "
-                    f"theme `{ev['theme']}`, game {'ON, points hidden' if ev['find'] else 'off'}.")
+    await log_event(f"🎅 Surprise `{eid}` started by <@{ev['by']}>: **{pamt(ev['amt'])}** each to **{len(others)}** people ({pamt(cost)} from the giver"
+                    f"{', who is on the list too' if len(ok) > len(others) else ''}), theme `{ev['theme']}`, game {'ON, points hidden' if ev['find'] else 'off'}, "
+                    + (f"one gift every {gap // 60} min (about {span // 60} min in all)." if gap else "all at once."))
+    if gap:
+        return                                                        # _sg_run takes it from here: _sg_deliver, then the vote opens
     vote_url = None
     if ev["find"]:
         if await _sg_post_vote(ev, guild):
@@ -13729,6 +13760,88 @@ async def _sg_start(eid: str) -> None:
     task.add_done_callback(_background_tasks.discard)
     if not ev["find"]:
         await EXTRAS.sg_clear()                                       # no game: it is finished (the DMs carry on by themselves)
+
+
+async def _sg_open_vote(eid: str) -> None:
+    """Spread-out gifts: everybody has theirs now, so the voting message goes up and the voting time starts."""
+    guild = _sg_guild()
+    async with EXTRAS._sg_lock:
+        ev = EXTRAS.surprise
+        if ev is None or ev["id"] != eid or ev["phase"] != "live" or ev["open"]:
+            return
+        now = int(time.time())
+        ev.update(open=True, end=now + ev["dur"], hard=now + ev["dur"] + SURPRISE_REVEAL_SECONDS + 3600)
+        err = await EXTRAS.sg_save(ev)
+        if err:
+            logger.warning("Surprise %s: %s", eid, err)
+    posted = await _sg_post_vote(ev, guild)
+    ch = await _sg_channel(RESET_ANNOUNCE_CHANNEL_ID)
+    if posted and ch is not None:
+        url = f"https://discord.com/channels/{ev['g']}/{ev['ch']}/{ev['msg']}"
+        chunks = _sg_chunk_mentions(ev["voters"])
+        text = (f"🔎 **Everybody has their gift now! Find the person who gave you this surprise to get +{pfmt(ev['bonus'])} more!**\n"
+                f"Vote here: {url}\n⏰ Voting ends <t:{ev['end']}:R>")
+        try:
+            await ch.send((chunks[0] + "\n" if chunks else "") + text, allowed_mentions=discord.AllowedMentions(everyone=False, roles=False, users=True))
+            for extra in chunks[1:]:
+                await ch.send(extra, allowed_mentions=discord.AllowedMentions(everyone=False, roles=False, users=True))
+        except discord.HTTPException:
+            await log_event(f"⚠️ Surprise `{eid}`: posting the 'voting is open' message failed.")
+    await log_event(f"🔎 Surprise `{eid}`: every gift is delivered, voting is open until <t:{ev['end']}:f>.")
+
+
+async def _sg_deliver(eid: str) -> None:
+    """Gifts that are spread out ('one every 10 min'): one person at a time, at their own time. For each: the points, the private message
+    and a small line in the announcement channel. Every step is saved first, so a restart carries on without paying anybody twice."""
+    guild = _sg_guild()
+    failed: list[str] = []
+    while True:
+        ev = EXTRAS.surprise
+        if ev is None or ev["id"] != eid or ev["phase"] != "live" or ev["open"]:
+            return
+        todo = [(i, u) for i, u in enumerate(ev["rec"]) if u not in ev["done"]]
+        if not todo:
+            break
+        idx, uid = todo[0]
+        await asyncio.sleep(max(0, ev["started"] + idx * ev["gap"] - time.time()))
+        async with EXTRAS._sg_lock:
+            ev = EXTRAS.surprise
+            if ev is None or ev["id"] != eid or ev["phase"] != "live" or uid in ev["done"]:
+                continue
+            m = await _sg_member(guild, uid) if guild is not None else None
+            ev["done"].append(uid)
+            err = await EXTRAS.sg_save(ev)                            # saved BEFORE the points move
+            if err:
+                logger.warning("Surprise %s: %s", eid, err)
+            if uid != ev["by"]:                                        # the giver is on the list for show: they paid for the others
+                POINTS.add_balance(uid if m is not None else ev["by"], ev["amt"])   # someone who left: the gift goes back to the giver
+        if m is None:
+            await log_event(f"⚠️ Surprise `{eid}`: <@{uid}> is not in the server any more, their gift went back to the giver.")
+            continue
+        th = SURPRISE_THEMES[ev["theme"]]
+        try:
+            await m.send(embed=_sg_embed(ev, dm=True))
+            if ev["find"]:
+                await m.send(f"🔎 **Find the person who gave you this surprise to get +{pfmt(ev['bonus'])} more!**\n"
+                             "Voting opens when everybody has their gift. I'll announce it in the server. 😼")
+        except (discord.Forbidden, discord.HTTPException):
+            failed.append(m.display_name)
+        ch = await _sg_channel(RESET_ANNOUNCE_CHANNEL_ID)
+        if ch is not None:
+            try:
+                await ch.send(f"{th['emoji']} <@{uid}> has received a gift from {th['the']}!",
+                              allowed_mentions=discord.AllowedMentions(everyone=False, roles=False, users=True))
+            except discord.HTTPException:
+                await log_event(f"⚠️ Surprise `{eid}`: posting the line for <@{uid}> failed.")
+    ev = EXTRAS.surprise
+    if ev is None or ev["id"] != eid:
+        return
+    await _sg_dm_user(ev["by"], f"📨 All **{len(ev['done'])}** gifts are delivered." + (f" {len(failed)} private messages could not be sent ({', '.join(failed)[:300]}), they still got the points." if failed else ""))
+    await log_event(f"📨 Surprise `{eid}` delivered to {len(ev['done'])} people" + (f", {len(failed)} DMs failed ({', '.join(failed)[:300]})." if failed else "."))
+    if ev["find"]:
+        await _sg_open_vote(eid)
+    else:
+        await EXTRAS.sg_clear()
 
 
 async def _sg_member_name(guild, uid: int) -> str:
@@ -13805,6 +13918,11 @@ async def _sg_run(eid: str) -> None:
             await _sg_start(eid)
         ev = EXTRAS.surprise
         if ev and ev["id"] == eid and ev["phase"] == "live":
+            if not ev["open"]:                                        # gifts delivered one by one: carry on (or resume) delivering
+                await _sg_deliver(eid)
+                ev = EXTRAS.surprise
+                if not (ev and ev["id"] == eid and ev["phase"] == "live" and ev["open"] and ev["find"]):
+                    return
             if not ev["find"]:
                 await EXTRAS.sg_clear()
                 return
@@ -13834,13 +13952,19 @@ async def _sg_stop(by_uid: int) -> str:
     if task is not None:
         task.cancel()
     was_live = ev["phase"] in ("live", "revealing")
+    refund = 0
+    if ev["phase"] == "live" and not ev.get("open", True):          # spread-out gifts that were not delivered yet go back to the giver
+        refund = ev["amt"] * len([u for u in ev["rec"] if u != ev["by"] and u not in ev["done"]])
+        if refund:
+            POINTS.add_balance(ev["by"], refund)
     if was_live:
         await _sg_refresh_vote(ev, note="This surprise was ended early by a manager.")
     await EXTRAS.sg_clear()
+    back = f" The {pamt(refund)} of gifts that were not delivered yet went back to the giver." if refund else ""
     if ev["by"] != by_uid:
-        await _sg_dm_user(ev["by"], "🛑 A manager ended your surprise." + (" The gifts that were already given stay given." if was_live else " Nothing was taken from you."))
-    await log_event(f"🛑 Surprise `{ev['id']}` (giver <@{ev['by']}>) was stopped by <@{by_uid}> while {ev['phase']}. Points are visible again.")
-    return "✅ Stopped. " + ("Gifts already given stay given, no bonus is paid, and points are visible again." if was_live else "Nothing had been taken yet.")
+        await _sg_dm_user(ev["by"], "🛑 A manager ended your surprise." + (" The gifts that were already given stay given." if was_live else " Nothing was taken from you.") + back)
+    await log_event(f"🛑 Surprise `{ev['id']}` (giver <@{ev['by']}>) was stopped by <@{by_uid}> while {ev['phase']}. Points are visible again.{back}")
+    return "✅ Stopped. " + ("Gifts already given stay given, no bonus is paid, and points are visible again." if was_live else "Nothing had been taken yet.") + back
 
 
 def _sg_status_text(ev: dict | None, manager: bool) -> str:
@@ -13852,6 +13976,8 @@ def _sg_status_text(ev: dict | None, manager: bool) -> str:
         lines.append(f"Giver: <@{ev['by']}>")
     if ev["phase"] == "scheduled":
         lines.append(f"⏰ Starts <t:{ev['at']}:R> (<t:{ev['at']}:f>). `?surprise cancel` stops it before it starts.")
+    elif ev["phase"] == "live" and not ev.get("open", True):
+        lines.append(f"🎁 Delivering one gift every {ev['gap'] // 60} min: {len(ev['done'])}/{len(ev['rec'])} done.")
     elif ev["phase"] == "live":
         lines.append(f"🔎 Voting ends <t:{ev['end']}:R> · {len(ev['votes'])}/{len(ev['voters'])} voted · {len(ev['rec'])} got the gift")
     else:
@@ -13864,9 +13990,15 @@ def _sg_preview(plan: dict, giver_id: int, ok: list, low: list, cost: int, balan
     ev = dict(plan, bonus=_sg_bonus(plan["amt"]))
     when = f"<t:{plan['at']}:f> (<t:{plan['at']}:R>)" if plan["at"] else "right after you press Confirm"
     info = discord.Embed(title="📝 Check it before it goes out", color=discord.Color.blurple())
-    who = f"**{len(ok)}** people: " + ", ".join(m.display_name for m in ok[:20]) + (f" … +{len(ok) - 20} more" if len(ok) > 20 else "") if plan["aud"] == "specific" else f"**{len(ok)}** people have at least {pamt(SURPRISE_MIN_BALANCE)}"
-    info.add_field(name="👥 Who gets it", value=who + (f"\n⏭️ Left out (under {pamt(SURPRISE_MIN_BALANCE)}): " + ", ".join(m.display_name for m in low[:15]) if low and plan["aud"] == "specific" else ""), inline=False)
-    info.add_field(name="💸 Cost", value=f"{pamt(plan['amt'])} × {len(ok)} = **{pamt(cost)}**\nYou have {pamt(balance)} → {pamt(balance - cost)} after.\nTaken when it starts.", inline=True)
+    others = [m for m in ok if m.id != giver_id]
+    has_self = len(others) != len(ok)
+    who = (f"**{len(ok)}** people: " + ", ".join(m.display_name for m in ok[:20]) + (f" … +{len(ok) - 20} more" if len(ok) > 20 else "")) if plan["aud"] == "specific" \
+        else f"**{len(others)}** people have at least {pamt(SURPRISE_MIN_BALANCE)}" + (" (and you get it too, so nobody can tell)" if has_self else "")
+    who += ("\n⏭️ Left out (under " + pamt(SURPRISE_MIN_BALANCE) + "): " + ", ".join(m.display_name for m in low[:15])) if low and plan["aud"] == "specific" else ""
+    if not has_self:
+        who += "\n⚠️ **You are not on the list.** Everybody else gets a gift but you don't, so people may guess it is you. Add your own name to the list."
+    info.add_field(name="👥 Who gets it", value=who[:1024], inline=False)
+    info.add_field(name="💸 Cost", value=f"{pamt(plan['amt'])} × {len(others)} = **{pamt(cost)}**\nYou have {pamt(balance)} → {pamt(balance - cost)} after.\nTaken when it starts.", inline=True)
     info.add_field(name="⏰ Starts", value=when, inline=True)
     if plan["find"]:
         info.add_field(name="🔎 Guessing game: ON", inline=False, value=(
@@ -13952,9 +14084,11 @@ async def _sg_create(owner_id: int, plan: dict, hours: int) -> str:
     now = int(time.time())
     ev = {"id": f"{now:x}{random.randrange(16 ** 3):03x}", "g": guild.id, "by": owner_id, "amt": plan["amt"], "text": plan["text"], "find": plan["find"],
           "theme": plan["theme"], "aud": plan["aud"], "uids": plan["uids"], "at": plan["at"] or now, "dur": hours * 3600, "phase": "scheduled",
-          "rec": [], "voters": [], "votes": {}, "ch": 0, "msg": 0, "end": 0, "reveal": 0, "hard": 0, "bonus": _sg_bonus(plan["amt"]), "right": [], "started": 0}
+          "rec": [], "voters": [], "votes": {}, "ch": 0, "msg": 0, "end": 0, "reveal": 0, "hard": 0, "bonus": _sg_bonus(plan["amt"]), "right": [], "started": 0,
+          "gap": int(plan.get("gap") or 0), "done": [], "open": False}
     ok, _low = _sg_recipients(guild, ev)
-    if not ok or POINTS.points(owner_id) < ev["amt"] * len(ok):
+    others = [m for m in ok if m.id != owner_id]
+    if not others or POINTS.points(owner_id) < ev["amt"] * len(others):
         return "❌ Things changed while you were looking at the preview (people's points or yours). Nothing was taken. Type `?surprise …` again."
     err = await EXTRAS.sg_save(ev)
     if err:
@@ -13967,6 +14101,440 @@ async def _sg_create(owner_id: int, plan: dict, hours: int) -> str:
     return "✅ **Done!** It is starting now. I'll send you a report when the private messages are out. 🐾"
 
 
+# ---- the button-by-button setup (type ?surprise with nothing after it) -----------------------------------------------------
+_SG_GAPS = ((0, "All at once"), (600, "10 min"), (1200, "20 min"), (1800, "30 min"), (2400, "40 min"), (3600, "1 hour"))
+_SG_STEPS = ("intro", "amount", "theme", "text", "game", "time", "people", "delay", "review")
+_SG_PAGE = 15                                                          # name buttons per page: 3 rows of 5 (the other 2 rows hold the controls)
+
+
+def _sg_theme_when(theme: str) -> int:
+    """The theme's own date as a time (Christmas = 25 Dec 00:00, the next one coming up), or 0 when the theme has none."""
+    d = SURPRISE_THEMES[theme].get("date")
+    if not d:
+        return 0
+    now = datetime.now(_LIMIT_TZ)
+    dt = datetime(now.year, d[0], d[1], 0, 0, tzinfo=_LIMIT_TZ)
+    if dt.timestamp() < time.time() + 60:
+        dt = dt.replace(year=now.year + 1)
+    return int(dt.timestamp())
+
+
+def _sg_fmt_ts(ts: int) -> str:
+    return datetime.fromtimestamp(ts, _LIMIT_TZ).strftime("%d %b %Y, %H:%M")
+
+
+def _sg_gap_text(gap: int) -> str:
+    return "all at once" if not gap else f"one person every {gap // 60} min" if gap < 3600 else "one person every hour"
+
+
+def _sg_server_preview(plan: dict, ok: list, start_ts: int) -> tuple[str, list[discord.Embed]]:
+    """How the announcement channel will look (for the review step of the setup)."""
+    th = SURPRISE_THEMES[plan["theme"]]
+    ev = dict(plan, bonus=_sg_bonus(plan["amt"]))
+    if plan.get("gap"):
+        base = start_ts or int(time.time())
+        names = [m for m in ok][:3]
+        lines = [f"<t:{base + i * plan['gap']}:t> → {th['emoji']} **{m.display_name}** has received a gift from {th['the']}!" for i, m in enumerate(names)]
+        more = f"\n… and so on, one every {plan['gap'] // 60} min, for {len(ok)} people." if len(ok) > len(names) else ""
+        note = "\n\n(Nobody is pinged with @everyone. Each person gets their private message at their own time.)"
+        return "**Spread-out delivery — the channel gets one small line per person:**", [discord.Embed(description="\n".join(lines) + more + note, color=discord.Color(th["color"]))]
+    if plan["aud"] == "everyone":
+        return "**One announcement that pings @everyone:**", [_sg_embed(ev, dm=False)]
+    mentions = ", ".join(m.display_name for m in ok[:20])
+    return f"**One announcement that mentions: {mentions}**", [_sg_embed(ev, dm=False)]
+
+
+class _SgAmountModal(discord.ui.Modal, title="How much does each person get?"):
+    amount = discord.ui.TextInput(label=f"{PTS_NAME} for EACH person (a number)", placeholder="100", min_length=1, max_length=9)
+
+    def __init__(self, wiz: "SurpriseWizard") -> None:
+        super().__init__()
+        self.wiz = wiz
+        self.amount.default = str(wiz.amt)
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        raw = str(self.amount.value).replace(",", "").replace(" ", "")
+        if not raw.isdigit() or not 1 <= int(raw) <= SURPRISE_MAX_AMOUNT:
+            await interaction.response.send_message(f"❌ Please type a whole number from 1 to {SURPRISE_MAX_AMOUNT:,}, like `100`. Press the ✏️ button to try again.", ephemeral=True)
+            return
+        self.wiz.amt = int(raw)
+        await self.wiz._show(interaction)
+
+
+class _SgTextModal(discord.ui.Modal, title="Your message"):
+    text = discord.ui.TextInput(label="What do you want to say?", style=discord.TextStyle.paragraph, min_length=1, max_length=SURPRISE_TEXT_MAX)
+
+    def __init__(self, wiz: "SurpriseWizard") -> None:
+        super().__init__()
+        self.wiz = wiz
+        self.text.default = wiz.text[:SURPRISE_TEXT_MAX]
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        value = discord.utils.escape_mentions(str(self.text.value).strip())
+        if not value:
+            await interaction.response.send_message("❌ The message is empty. Press the ✏️ button to try again.", ephemeral=True)
+            return
+        self.wiz.text = value
+        self.wiz.text_custom = value != SURPRISE_THEMES[self.wiz.theme]["default_text"]
+        await self.wiz._show(interaction)
+
+
+class _SgTimeModal(discord.ui.Modal, title="When should it be sent?"):
+    day = discord.ui.TextInput(label="Date (year-month-day)", placeholder="2026-12-25", min_length=8, max_length=10)
+    clock = discord.ui.TextInput(label="Time (24-hour, hour:minute)", placeholder="00:00", min_length=3, max_length=5)
+
+    def __init__(self, wiz: "SurpriseWizard") -> None:
+        super().__init__()
+        self.wiz = wiz
+        ts = wiz.when_ts() or (int(time.time()) + 3600)
+        local = datetime.fromtimestamp(ts, _LIMIT_TZ)
+        self.day.default, self.clock.default = local.strftime("%Y-%m-%d"), local.strftime("%H:%M")
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        when = _parse_local_dt(f"{str(self.day.value).strip()} {str(self.clock.value).strip()}")
+        now = int(time.time())
+        if when is None:
+            msg = "❌ I couldn't read that. Use a date like `2026-12-25` and a time like `00:00`. Press the 📅 button to try again."
+        elif when < now + 60:
+            msg = "❌ That time has already passed. Pick a time at least a minute from now."
+        elif when > now + SURPRISE_MAX_DAYS_AHEAD * 86400:
+            msg = f"❌ That is too far away (the limit is {SURPRISE_MAX_DAYS_AHEAD} days)."
+        else:
+            self.wiz.when_mode, self.wiz.when_custom = "custom", when
+            await self.wiz._show(interaction)
+            return
+        await interaction.response.send_message(msg, ephemeral=True)
+
+
+class SurpriseWizard(discord.ui.View):
+    """The whole surprise set up with buttons, one screen at a time. Nothing is sent or taken until the very last Confirm."""
+
+    def __init__(self, owner_id: int, guild) -> None:
+        super().__init__(timeout=900)
+        self.owner_id, self.guild = owner_id, guild
+        self.step = "intro"
+        self.amt = 100
+        self.theme = "general"
+        self.text, self.text_custom = SURPRISE_THEMES["general"]["default_text"], False
+        self.find: bool | None = None
+        self.hours = SURPRISE_DEFAULT_HOURS
+        self.when_mode, self.when_custom = "default", 0                # default = the theme's own date (or right away if it has none)
+        self.selected: set[int] = set()
+        self.all_flag = False                                          # "Everyone" was pressed and nothing was changed since → @everyone
+        self.page = 0
+        self.gap = 0
+        self.message: discord.Message | None = None
+        self.done = False
+        self._render()
+
+    # ---- state -> plan ----
+    def when_ts(self) -> int:
+        if self.when_mode == "now":
+            return 0
+        return _sg_theme_when(self.theme) if self.when_mode == "default" else self.when_custom
+
+    def plan(self) -> dict:
+        everyone = self.all_flag
+        return {"amt": self.amt, "text": self.text, "find": bool(self.find), "theme": self.theme, "at": self.when_ts(), "aud": "everyone" if everyone else "specific",
+                "names": [], "uids": [] if everyone else sorted(self.selected), "gap": self.gap}
+
+    def members(self) -> list:
+        return sorted((m for m in self.guild.members if not m.bot), key=lambda m: ((m.display_name or "").lower(), m.id))
+
+    def _recipients(self) -> tuple[list, list]:
+        plan = self.plan()
+        return _sg_recipients(self.guild, {"by": self.owner_id, "aud": plan["aud"], "uids": plan["uids"]})
+
+    # ---- buttons ----
+    def _add(self, label: str, cb, row: int, style=discord.ButtonStyle.secondary, emoji: str | None = None, disabled: bool = False) -> None:
+        btn = discord.ui.Button(label=label, style=style, emoji=emoji, row=row, disabled=disabled)
+        btn.callback = cb
+        self.add_item(btn)
+
+    def _nav(self, row: int, next_ok: bool = True, next_label: str = "Next") -> None:
+        i = _SG_STEPS.index(self.step)
+        self._add("Back", lambda it: self._go(it, _SG_STEPS[i - 1]), row, emoji="◀️")
+        self._add(next_label, lambda it: self._go(it, _SG_STEPS[i + 1]), row, discord.ButtonStyle.primary, emoji="▶️", disabled=not next_ok)
+        self._add("Cancel", self._cancel, row, discord.ButtonStyle.danger, emoji="✖️")
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        return interaction.user.id == self.owner_id
+
+    async def _go(self, interaction: discord.Interaction, step: str) -> None:
+        self.step = step
+        await self._show(interaction)
+
+    async def _show(self, interaction: discord.Interaction) -> None:
+        embed = self._render()
+        await interaction.response.edit_message(content=None, embed=embed, view=self)
+
+    async def _cancel(self, interaction: discord.Interaction) -> None:
+        if self.done:
+            return
+        self.done = True
+        self.stop()
+        await interaction.response.edit_message(content="✖️ Setup cancelled. Nothing was sent and nothing was taken. Type `?surprise` any time to start again.", embed=None, view=None)
+
+    async def on_timeout(self) -> None:
+        if not self.done and self.message is not None:
+            try:
+                await self.message.edit(content="⌛ This setup timed out (15 minutes). Nothing was sent. Type `?surprise` to start again.", embed=None, view=None)
+            except discord.HTTPException:
+                pass
+
+    def current_embed(self) -> discord.Embed:
+        return self._render()
+
+    # ---- one screen per step ----
+    def _render(self) -> discord.Embed:
+        self.clear_items()
+        th = SURPRISE_THEMES[self.theme]
+        n = len(_SG_STEPS) - 1
+        pos = _SG_STEPS.index(self.step)
+        e = discord.Embed(color=discord.Color(th["color"]) if self.step != "intro" else discord.Color.gold())
+        e.set_footer(text="Nothing is sent until the very last step · ◀️ Back goes back · ✖️ Cancel stops everything")
+        if self.step == "intro":
+            e.title = "🧙 Secret surprise — setup"
+            e.description = (
+                f"Hi! I'll help you give a **secret present** to the server. 🎁\n"
+                f"I take the {PTS_NAME} from **you**, give the same amount to each person, and **nobody is told it was you**.\n\n"
+                "**How this works**\n"
+                "• I'll ask a few small questions, one screen at a time.\n"
+                "• You only press **buttons**. Sometimes a button opens a small window where you type a number or a message, then press *Submit*.\n"
+                "• The button you chose turns **green**.\n"
+                "• ▶️ **Next** goes forward, ◀️ **Back** goes back so you can change things, ✖️ **Cancel** stops everything.\n"
+                "• At the end I show you exactly what everybody will see. **Nothing is sent until you press Confirm.**\n\n"
+                "Ready? Press the green button!")
+            self._add("Start the setup", lambda it: self._go(it, "amount"), 0, discord.ButtonStyle.success, emoji="🚀")
+            self._add("Cancel", self._cancel, 0, discord.ButtonStyle.danger, emoji="✖️")
+            return e
+        e.title = f"{th['emoji']} Surprise setup — step {pos} of {n}"
+        if self.step == "amount":
+            e.description = (f"**💰 How many {PTS_NAME} should EACH person get?**\n\n"
+                             "Press ✏️ **Type the amount**, write a number like `100` and press Submit.\n"
+                             f"Right now it is **{pfmt(self.amt)}** for each person. If that is fine, just press **Next**.\n\n"
+                             f"*The price is that number × the number of people. I show you the price before anything is sent.*")
+            self._add("Type the amount", self._amount_modal, 0, discord.ButtonStyle.primary, emoji="✏️")
+            self._nav(1)
+        elif self.step == "theme":
+            lines = "\n".join(f"{t['emoji']} **{t['name']}** — “{t['line']} +100 …!”" for t in SURPRISE_THEMES.values())
+            e.description = ("**🎭 Pick a theme**\n\nThe theme changes how the message sounds and who the “giver” is called. "
+                             f"Right now: **{th['emoji']} {th['name']}**.\n\n{lines}")
+            for k, t in SURPRISE_THEMES.items():
+                self._add(t["name"], self._pick_theme(k), 0, discord.ButtonStyle.success if k == self.theme else discord.ButtonStyle.secondary, emoji=t["emoji"])
+            self._nav(1)
+        elif self.step == "text":
+            e.description = ("**✉️ Your message**\n\nThis is what people read in their private message and in the server.\n"
+                             "I already wrote a nice **default message** for this theme (below).\n"
+                             "• Happy with it? Just press **Next**.\n"
+                             "• Want your own words? Press ✏️ **Edit the message**, change it and press Submit.\n"
+                             "• Changed your mind? Press 🔄 **Use the default message**.\n\n"
+                             f"**Your message right now** ({'your own' if self.text_custom else 'the default'}):\n{_sg_quote(self.text)}")
+            self._add("Edit the message", self._text_modal, 0, discord.ButtonStyle.primary, emoji="✏️")
+            self._add("Use the default message", self._default_text, 0, emoji="🔄", disabled=not self.text_custom)
+            self._nav(1)
+        elif self.step == "game":
+            on = "—" if self.find is None else ("**Yes**" if self.find else "**No**")
+            e.description = (f"**🔎 The guessing game** (your choice: {on})\n\n"
+                             "**Yes** → after the gifts, everybody who got one can **vote for who they think gave it**. Anyone who guesses right gets "
+                             f"**+{SURPRISE_BONUS_PERCENT}% of your gift from Milo** (it does not cost you anything extra).\n"
+                             "While the game runs, other people's points are **hidden** so nobody can spy.\n"
+                             "When voting ends I show the result, and **6 minutes 40 seconds later I reveal that it was you**.\n\n"
+                             "**No** → it is just a gift. Nothing is hidden.\n\n" +
+                             (f"⏳ **How long should voting stay open?** Right now: **{self.hours} hours** (the usual is 24). Tap a time to change it." if self.find else "Press **Yes** or **No** to continue."))
+            self._add("Yes — play the game", self._pick_find(True), 0, discord.ButtonStyle.success if self.find is True else discord.ButtonStyle.secondary, emoji="✅")
+            self._add("No — just a gift", self._pick_find(False), 0, discord.ButtonStyle.success if self.find is False else discord.ButtonStyle.secondary, emoji="❌")
+            if self.find:
+                for h in SURPRISE_VOTE_HOURS:
+                    self._add(f"{h} h" + (" (usual)" if h == SURPRISE_DEFAULT_HOURS else ""), self._pick_hours(h), 1,
+                              discord.ButtonStyle.success if h == self.hours else discord.ButtonStyle.secondary)
+            self._nav(2, next_ok=self.find is not None)
+        elif self.step == "time":
+            ts = self.when_ts()
+            bad = bool(ts) and not (time.time() + 60 <= ts <= time.time() + SURPRISE_MAX_DAYS_AHEAD * 86400)
+            theme_ts = _sg_theme_when(self.theme)
+            e.description = ("**⏰ When should it be sent?**\n\n"
+                             f"Right now: **{'right away, when you press Confirm' if not ts else _sg_fmt_ts(ts)}**" + (f" (<t:{ts}:R>)" if ts else "") + "\n\n"
+                             "• ▶️ **Right away** — as soon as you press Confirm at the end.\n"
+                             + (f"• {th['emoji']} **{th['name']} date** — the usual date for this theme: **{_sg_fmt_ts(theme_ts)}**.\n" if theme_ts else "")
+                             + "• 📅 **Pick date & time** — type your own date and time (24-hour clock, like `2026-12-25` and `00:00`).\n\n"
+                             "*Nothing is taken from you until that time. I check your balance again then.*"
+                             + ("\n\n⚠️ **That time is not possible any more.** Pick another." if bad else ""))
+            self._add("Right away", self._pick_when("now"), 0, discord.ButtonStyle.success if not ts else discord.ButtonStyle.secondary, emoji="▶️")
+            if theme_ts:
+                self._add(f"{th['name']} date", self._pick_when("default"), 0,
+                          discord.ButtonStyle.success if (self.when_mode == "default" and ts) else discord.ButtonStyle.secondary, emoji=th["emoji"])
+            self._add("Pick date & time", self._time_modal, 0, discord.ButtonStyle.success if self.when_mode == "custom" else discord.ButtonStyle.secondary, emoji="📅")
+            self._nav(1, next_ok=not bad)
+        elif self.step == "people":
+            people = self.members()
+            pages = max(1, -(-len(people) // _SG_PAGE))
+            self.page = min(self.page, pages - 1)
+            chunk = people[self.page * _SG_PAGE:(self.page + 1) * _SG_PAGE]
+            sel_names = [m.display_name for m in people if m.id in self.selected]
+            e.description = ("**👥 Who gets the gift?**\n\nTap a name to select it (**green = selected**). Tap again to un-select.\n"
+                             "• **Everyone** selects all, **Clear** un-selects all. Use ◀️ ▶️ to see more people.\n\n"
+                             "⚠️ **IMPORTANT: select YOURSELF too!** If you are the only one without a gift, everybody will guess it was you. "
+                             "You don't lose anything for it: you only pay for the **other** people.\n\n"
+                             f"Page **{self.page + 1}/{pages}** · selected **{len(self.selected)}**" + (" (everyone)" if self.all_flag else "") + ": "
+                             + (", ".join(sel_names)[:700] if sel_names else "nobody yet")
+                             + ("" if self.owner_id in self.selected or not self.selected else "\n\n⚠️ **You are not selected yet.**"))
+            for k, m in enumerate(chunk):
+                mine = m.id == self.owner_id
+                self._add((m.display_name or str(m.id))[:20] + (" (you)" if mine else ""), self._toggle(m.id), k // 5,
+                          discord.ButtonStyle.success if m.id in self.selected else discord.ButtonStyle.secondary)
+            self._add("Everyone", self._select_all, 3, emoji="🌍")
+            self._add("Clear", self._clear, 3, emoji="🧹", disabled=not self.selected)
+            self._add("Previous people", self._page_move(-1), 3, emoji="⬅️", disabled=self.page == 0)
+            self._add("More people", self._page_move(1), 3, emoji="➡️", disabled=self.page >= pages - 1)
+            names_btn = discord.ui.Button(label="Names", emoji="👥", custom_id=SV_PREFIX + "names", row=3, style=discord.ButtonStyle.secondary)
+            self.add_item(names_btn)                                   # answered by the raw listener, like the other Names buttons
+            self._nav(4, next_ok=bool(self.selected))
+        elif self.step == "delay":
+            ok, _ = self._recipients()
+            n_people = len(ok)
+            span = self.gap * max(0, n_people - 1)
+            e.description = ("**📬 How fast should the gifts go out?**\n\n"
+                             "• **All at once** — everybody gets their gift and private message together. I send the private messages one by one with tiny pauses so Discord never blocks me.\n"
+                             "• **10 min … 1 hour** — one person at a time, with this wait between each person. "
+                             "Example with 1 hour: Kiki gets it at 00:00, Archo at 01:00, Anya at 02:00 … For each person I send their private message and a small line in the server like "
+                             f"“{th['emoji']} Kiki has received a gift from {th['the']}!”. Nobody is pinged with @everyone.\n\n"
+                             f"Right now: **{_sg_gap_text(self.gap)}**" + (f" → about **{span // 60} minutes** in all for {n_people} people." if self.gap and n_people > 1 else ".")
+                             + ("\n🔎 With the game, voting opens after the **last** gift is delivered." if self.gap and self.find else ""))
+            for k, (g, label) in enumerate(_SG_GAPS):
+                self._add(label, self._pick_gap(g), k // 3, discord.ButtonStyle.success if g == self.gap else discord.ButtonStyle.secondary)
+            self._nav(2)
+        else:                                                           # review
+            self._review(e)
+        return e
+
+    def _review(self, e: discord.Embed) -> None:
+        plan = self.plan()
+        ok, low = self._recipients()
+        others = [m for m in ok if m.id != self.owner_id]
+        cost, balance = plan["amt"] * len(others), POINTS.points(self.owner_id)
+        ts = plan["at"]
+        problems = []
+        if not others:
+            problems.append(f"Nobody else would get it (nobody selected has at least {pamt(SURPRISE_MIN_BALANCE)}).")
+        if cost > balance:
+            problems.append(f"It costs {pamt(cost)} but you only have {pamt(balance)}.")
+        if ts and not (time.time() + 60 <= ts <= time.time() + SURPRISE_MAX_DAYS_AHEAD * 86400):
+            problems.append("The start time is not possible any more. Go back to the time step.")
+        if EXTRAS.surprise is not None:
+            problems.append("Another surprise is already waiting or running. Only one at a time.")
+        e.title = f"{SURPRISE_THEMES[self.theme]['emoji']} Surprise setup — check everything"
+        e.description = "**✅ Last step!** Look at everything. Use the two 👀 buttons to see exactly what people will receive. Nothing is sent until you press **Confirm**."
+        e.add_field(name="🎁 The gift", value=f"**{pamt(plan['amt'])}** each · theme **{SURPRISE_THEMES[self.theme]['name']}**\n{_sg_quote(plan['text'][:300])}", inline=False)
+        names = ", ".join(m.display_name for m in ok[:25]) + (f" … +{len(ok) - 25} more" if len(ok) > 25 else "")
+        who = f"**{len(ok)}** people: {names}" if ok else "nobody"
+        if low:
+            who += f"\n⏭️ Left out (under {pamt(SURPRISE_MIN_BALANCE)}): " + ", ".join(m.display_name for m in low[:15])
+        if ok and self.owner_id not in {m.id for m in ok}:
+            who += "\n⚠️ **You are not on the list.** Everybody else gets a gift but you don't, so people may guess it is you. Go back and select yourself too."
+        e.add_field(name="👥 Who gets it", value=who[:1024], inline=False)
+        e.add_field(name="💸 Cost", value=f"{pamt(plan['amt'])} × {len(others)} = **{pamt(cost)}**\nYou have {pamt(balance)} → {pamt(balance - cost)} after.", inline=True)
+        e.add_field(name="⏰ Sent", value=("right away" if not ts else f"<t:{ts}:f>") + f"\n📬 {_sg_gap_text(self.gap)}", inline=True)
+        game = f"**Yes** — voting {self.hours} h, right guess = +{pamt(_sg_bonus(plan['amt']))} from Milo. Points are hidden while it runs. After the result, 6 min 40 s later the giver is revealed." if plan["find"] else "**No** — just a gift."
+        e.add_field(name="🔎 Guessing game", value=game, inline=False)
+        if problems:
+            e.add_field(name="❌ Fix this first", value="\n".join(problems)[:1024], inline=False)
+
+        async def see_dm(it: discord.Interaction) -> None:
+            ev = dict(plan, bonus=_sg_bonus(plan["amt"]))
+            extra = (f"\n\n🔎 *Second private message:* **Find the person who gave you this surprise to get +{pfmt(ev['bonus'])} more!**" if plan["find"] else "")
+            await it.response.send_message("👀 **This is the private message each person gets:**" + extra, embed=_sg_embed(ev, dm=True))
+
+        async def see_server(it: discord.Interaction) -> None:
+            content, embeds = _sg_server_preview(plan, ok, ts)
+            await it.response.send_message("👀 " + content, embeds=embeds)
+
+        async def confirm(it: discord.Interaction) -> None:
+            if self.done:
+                return
+            self.done = True
+            self.stop()
+            await it.response.edit_message(content="⏳ One moment…", embed=None, view=None)
+            result = await _sg_create(self.owner_id, plan, self.hours)
+            await it.edit_original_response(content=result)
+
+        self._add("See the private message", see_dm, 0, emoji="👀")
+        self._add("See the server message", see_server, 0, emoji="👀")
+        i = _SG_STEPS.index("review")
+        self._add("Back", lambda it: self._go(it, _SG_STEPS[i - 1]), 1, emoji="◀️")
+        self._add("Confirm — send it", confirm, 1, discord.ButtonStyle.success, emoji="✅", disabled=bool(problems))
+        self._add("Cancel", self._cancel, 1, discord.ButtonStyle.danger, emoji="✖️")
+
+    # ---- callbacks ----
+    async def _amount_modal(self, interaction: discord.Interaction) -> None:
+        await interaction.response.send_modal(_SgAmountModal(self))
+
+    async def _text_modal(self, interaction: discord.Interaction) -> None:
+        await interaction.response.send_modal(_SgTextModal(self))
+
+    async def _time_modal(self, interaction: discord.Interaction) -> None:
+        await interaction.response.send_modal(_SgTimeModal(self))
+
+    async def _default_text(self, interaction: discord.Interaction) -> None:
+        self.text, self.text_custom = SURPRISE_THEMES[self.theme]["default_text"], False
+        await self._show(interaction)
+
+    def _pick_theme(self, key: str):
+        async def cb(interaction: discord.Interaction) -> None:
+            self.theme = key
+            if not self.text_custom:                                    # an untouched message follows the theme; your own words stay
+                self.text = SURPRISE_THEMES[key]["default_text"]
+            await self._show(interaction)
+        return cb
+
+    def _pick_find(self, value: bool):
+        async def cb(interaction: discord.Interaction) -> None:
+            self.find = value
+            await self._show(interaction)
+        return cb
+
+    def _pick_hours(self, hours: int):
+        async def cb(interaction: discord.Interaction) -> None:
+            self.hours = hours
+            await self._show(interaction)
+        return cb
+
+    def _pick_when(self, mode: str):
+        async def cb(interaction: discord.Interaction) -> None:
+            self.when_mode = mode
+            await self._show(interaction)
+        return cb
+
+    def _pick_gap(self, gap: int):
+        async def cb(interaction: discord.Interaction) -> None:
+            self.gap = gap
+            await self._show(interaction)
+        return cb
+
+    def _toggle(self, uid: int):
+        async def cb(interaction: discord.Interaction) -> None:
+            self.selected.symmetric_difference_update({uid})
+            self.all_flag = False
+            await self._show(interaction)
+        return cb
+
+    async def _select_all(self, interaction: discord.Interaction) -> None:
+        self.selected = {m.id for m in self.members()}
+        self.all_flag = True
+        await self._show(interaction)
+
+    async def _clear(self, interaction: discord.Interaction) -> None:
+        self.selected.clear()
+        self.all_flag = False
+        await self._show(interaction)
+
+    def _page_move(self, delta: int):
+        async def cb(interaction: discord.Interaction) -> None:
+            self.page += delta
+            await self._show(interaction)
+        return cb
+
+
 # ---- the guide ---------------------------------------------------------------------------------------------------------
 def _sg_next_xmas() -> str:
     now = datetime.now(_LIMIT_TZ)
@@ -13976,9 +14544,10 @@ def _sg_next_xmas() -> str:
 
 def _sg_help_messages(manager: bool) -> list[discord.Embed]:
     xmas = _sg_next_xmas()
+    themes = ", ".join(f"`{k}`" for k in SURPRISE_THEMES)
     e1 = discord.Embed(title="🎁 Surprise guide — part 1: what is it?", color=discord.Color.gold(), description=(
         "A **surprise** is a secret present! 🎅\n"
-        f"You give some of **your own {PTS_NAME}** to everybody, and nobody is told it was you.\n\n"
+        f"You give some of **your own {PTS_NAME}** to people, and nobody is told it was you.\n\n"
         "**How it goes, step by step**\n"
         "```\n"
         "1. You tell Milo what to give and what to say.\n"
@@ -13987,16 +14556,54 @@ def _sg_help_messages(manager: bool) -> list[discord.Embed]:
         f"4. Milo takes the {PTS_NAME} from YOU and\n"
         "   gives the same amount to each person.\n"
         "5. Everybody gets a private message from Milo\n"
-        "   and an announcement appears in the server.\n"
+        "   and a note appears in the server.\n"
         "```\n"
         "**Good to know**\n"
         f"• Only people with at least **{SURPRISE_MIN_BALANCE} {PTS_NAME}** get a gift.\n"
-        f"• Price = {PTS_NAME} each × number of people. Milo shows the price first.\n"
+        f"• Price = {PTS_NAME} each × number of OTHER people. Milo shows the price first.\n"
+        "• **Put yourself on the list too!** You get the same message (you only pay for the others). "
+        "If you are the only one without a gift, everybody will guess it was you. 😼\n"
         "• Only **one** surprise can wait or run at a time.\n"
         "• Managers get the gift too, but they can't vote in the guessing game.\n"
-        "• Type your commands in a **private message (DM) with Milo**. If you type one in a server, Milo deletes it at once and talks to you in DMs, so nobody sees you.\n"
+        "• Do everything in a **private message (DM) with Milo**. If you type a command in a server, Milo deletes it at once and talks to you in DMs, so nobody sees you.\n"
         "• Everything you do is secret from players. Only managers can see Milo's log."))
-    e2 = discord.Embed(title="🎁 Surprise guide — part 2: the command, piece by piece", color=discord.Color.gold(), description=(
+    e_btn = discord.Embed(title="🎁 Surprise guide — part 2: the easy way (buttons)", color=discord.Color.gold(), description=(
+        "Type just this, in a DM with Milo:\n"
+        "```\n"
+        "?surprise\n"
+        "```\n"
+        "Milo sends a message with a **🚀 Start the setup** button. After that you only press buttons, one screen at a time.\n\n"
+        "**How to use the buttons**\n"
+        "• The button you picked turns **green**.\n"
+        "• A button with ✏️ or 📅 opens a **small window**. Type your answer there and press **Submit**.\n"
+        "• ▶️ **Next** goes forward. ◀️ **Back** goes back so you can change something. ✖️ **Cancel** stops everything (even on the last screen).\n"
+        "• **Nothing is sent** until you press ✅ **Confirm** on the very last screen.\n\n"
+        "**The screens**\n"
+        "```\n"
+        f"Step 1  How many {PTS_NAME} EACH person gets (type a number)\n"
+        "Step 2  Theme: Christmas, New Year, Birthday,\n"
+        "        Halloween or General\n"
+        "Step 3  Your message. A nice one is already written\n"
+        "        for the theme: keep it or write your own\n"
+        "Step 4  Guessing game: Yes or No (and for how many\n"
+        "        hours people can vote, usually 24)\n"
+        "Step 5  When to send it. The theme date is ready:\n"
+        "        Christmas = 25 Dec 00:00. Or right away,\n"
+        "        or type your own date and time\n"
+        "Step 6  Who gets it: tap the names (green = chosen).\n"
+        "        ➡️ shows more people. PICK YOURSELF TOO!\n"
+        "Step 7  How fast: all at once, or one person every\n"
+        "        10 / 20 / 30 / 40 min or 1 hour\n"
+        "Step 8  Check everything. Two 👀 buttons show the\n"
+        "        private message and the server message.\n"
+        "        Then press Confirm.\n"
+        "```\n"
+        "**About step 7 (spread out)**\n"
+        "With *1 hour*: at 00:00 Kiki gets her private message and the server says *“Kiki has received a gift from the Santa!”*. "
+        "At 01:00 Archo gets his, and the server says it for him, and so on. Nobody is pinged with @everyone. "
+        "With the game, voting opens after the **last** gift."))
+    e2 = discord.Embed(title="🎁 Surprise guide — part 3: the quick way (one command)", color=discord.Color.gold(), description=(
+        "Like typing it all at once. Good when you already know what you want.\n"
         "```\n"
         '?surprise  <points>  "<message>"  <game>  <theme>  [when]  <who>\n'
         "```\n"
@@ -14004,18 +14611,19 @@ def _sg_help_messages(manager: bool) -> list[discord.Embed]:
         "<points>   How many each person gets.        100\n"
         '"message"  What you want to say. Use quotes. "Merry Christmas!"\n'
         "<game>     yes = guessing game, no = no game. yes   or   no\n"
-        "<theme>    How it sounds:  xmas  or  general.  xmas\n"
+        "<theme>    How it sounds. Leave out = general.  xmas\n"
         "[when]     Optional. Leave it out = start now.\n"
         "             at 2026-12-25 00:00     (date, 24h time)\n"
         "             in 2h                   (d = days, h = hours, m = minutes)\n"
-        "<who>      everyone\n"
+        "<who>      everyone   (you are included)\n"
         "             or  specific archo kiki   (press the 👥 Names button\n"
-        "                                        to see the names I know)\n"
+        "                                        to see the names I know;\n"
+        "                                        add your own name too!)\n"
         "```\n"
-        "**Themes**\n"
-        "🎅 `xmas` → *\"The Santa has given you +100 …!\"*\n"
-        "🎁 `general` → *\"The surprise giver gave you +100 …!\"*"))
-    e3 = discord.Embed(title="🎁 Surprise guide — part 3: full examples", color=discord.Color.gold(), description=(
+        f"**Themes:** {themes}\n"
+        "🎅 `xmas` → *\"The Santa has given you +100 …!\"* · 🎁 `general` → *\"The surprise giver gave you +100 …!\"*\n"
+        "*(The quick way sends everything at once. For a spread-out delivery use the button way.)*"))
+    e3 = discord.Embed(title="🎁 Surprise guide — part 4: full examples", color=discord.Color.gold(), description=(
         "**Example 1 — Christmas, planned for 25th December at midnight, with the guessing game**\n"
         "```\n"
         f'?surprise 100 "Ho ho ho! Merry Christmas from Santa!" yes xmas at {xmas} everyone\n'
@@ -14025,7 +14633,7 @@ def _sg_help_messages(manager: bool) -> list[discord.Embed]:
         "  now        Milo shows a preview. You pick a voting time\n"
         "             (24h is the default) and press Confirm.\n"
         "  25th 12:00 AM (sharp)\n"
-        "             Milo takes 100 from you for each person,\n"
+        "             Milo takes 100 from you for each other person,\n"
         "             sends everybody the private message and\n"
         "             posts the announcement with @everyone.\n"
         "             Other people's points are now hidden.\n"
@@ -14042,13 +14650,12 @@ def _sg_help_messages(manager: bool) -> list[discord.Embed]:
         "  right away 50 each to everyone, DMs + announcement.\n"
         "             Done. Nothing is hidden, nobody votes.\n"
         "```\n"
-        "**Example 3 — only some friends**\n"
+        "**Example 3 — only some friends (and you)**\n"
         "```\n"
-        '?surprise 100 "Thanks for helping me!" no general specific archo kiki\n'
+        '?surprise 100 "Thanks for helping me!" no general specific archo kiki yourname\n'
         "```\n"
-        "Only archo and kiki get the gift and are mentioned.\n\n"
         "**Changed your mind?** `?surprise cancel` stops a surprise that has not started yet. `?surprise status` shows what is going on."))
-    e4 = discord.Embed(title="🎁 Surprise guide — part 4: the guessing game", color=discord.Color.gold(), description=(
+    e4 = discord.Embed(title="🎁 Surprise guide — part 5: the guessing game", color=discord.Color.gold(), description=(
         "When you say **yes**, after the gift Milo tells everybody: *\"Find the person who gave you this surprise!\"*\n"
         "```\n"
         "• Milo posts a voting message in the lottery channel\n"
@@ -14063,20 +14670,22 @@ def _sg_help_messages(manager: bool) -> list[discord.Embed]:
         "  6 minutes 40 seconds, then shows your name.\n"
         "```\n"
         "**Tip:** talk to the others and make them guess! 😼"))
+    embeds = [e1, e_btn, e2, e3, e4]
     if manager:
-        e5 = discord.Embed(title="🛠️ For managers", color=discord.Color.teal(), description=(
+        embeds.append(discord.Embed(title="🛠️ For managers", color=discord.Color.teal(), description=(
             "```\n"
             "?eventgive @name          let this person use ?surprise\n"
             "?eventgive remove @name   take the permission away\n"
             "?eventgive list           who may use it\n"
             "?surprise status          what is going on (shows the giver)\n"
             "?surprise stop            end it now (gifts stay given,\n"
-            "                          no bonus is paid, points show again)\n"
+            "                          no bonus is paid, points show again;\n"
+            "                          gifts not yet delivered go back\n"
+            "                          to the giver)\n"
             "```\n"
             "You can also give surprises yourself, and you also get the guide with `?shelp`. "
-            "Everything is written to the log channel. The giver's name is never shown to players until the reveal."))
-        return [e1, e2, e3, e4, e5]
-    return [e1, e2, e3, e4]
+            "Everything is written to the log channel. The giver's name is never shown to players until the reveal.")))
+    return embeds
 
 
 # ---- the text commands --------------------------------------------------------------------------------------------------
@@ -14106,11 +14715,11 @@ async def _handle_surprise_message(message: discord.Message, word: str) -> bool:
             pass
     warned = False
 
-    async def say(content: str | None = None, **kw) -> bool:
+    async def say(content: str | None = None, **kw):
+        """Sends a private message. Returns the sent message (truthy), or None when it could not be sent."""
         nonlocal warned
         try:
-            await author.send(content, **kw)
-            return True
+            return await author.send(content, **kw) or True
         except (discord.Forbidden, discord.HTTPException):
             if in_guild and not warned:
                 warned = True
@@ -14118,7 +14727,7 @@ async def _handle_surprise_message(message: discord.Message, word: str) -> bool:
                     await message.channel.send("📪 I can't send a private message to someone who tried a hidden command. Open your DMs for this server and try again.", delete_after=8)
                 except discord.HTTPException:
                     pass
-            return False
+            return None
 
     text = message.content.strip()
     parts = text.split(None, 1)
@@ -14128,7 +14737,7 @@ async def _handle_surprise_message(message: discord.Message, word: str) -> bool:
 
     if word == "?shelp":
         for embed in _sg_help_messages(manager):
-            if not await say(embed=embed, view=_sg_names_view() if embed.title.endswith("part 2: the command, piece by piece") else None):
+            if not await say(embed=embed, view=_sg_names_view() if embed.title.endswith("part 3: the quick way (one command)") else None):
                 break
         return True
 
@@ -14178,7 +14787,7 @@ async def _handle_surprise_message(message: discord.Message, word: str) -> bool:
         return True
 
     # ---- ?surprise ----
-    if sub in ("", "help"):
+    if sub == "help":
         await say(_SG_USAGE, view=_sg_names_view())
         return True
     if sub == "status":
@@ -14215,6 +14824,13 @@ async def _handle_surprise_message(message: discord.Message, word: str) -> bool:
     if not RESET_ANNOUNCE_CHANNEL_ID:
         await say("❌ The announcement channel isn't set up (a manager must set `RESET_ANNOUNCE_CHANNEL_ID`), so I have nowhere to announce it.")
         return True
+    if sub in ("", "setup", "start", "wizard"):                      # nothing after ?surprise: the button-by-button setup
+        wiz = SurpriseWizard(author.id, guild)
+        sent = await say("🧙 **Secret surprise setup**", embed=wiz.current_embed(), view=wiz)
+        wiz.message = sent or None
+        if sent:
+            await log_event(f"🎅 `?surprise` setup opened by <@{author.id}>.")
+        return True
     plan, err = _sg_parse(arg)
     if plan is None:
         await say(f"❌ {err}\n{_SG_USAGE}", view=_sg_names_view())
@@ -14227,12 +14843,13 @@ async def _handle_surprise_message(message: discord.Message, word: str) -> bool:
         plan["uids"] = [m.id for m in members]
     probe = {"by": author.id, "aud": plan["aud"], "uids": plan["uids"]}
     ok, low = _sg_recipients(guild, probe)
-    if not ok:
+    others = [m for m in ok if m.id != author.id]
+    if not others:
         await say(f"❌ Nobody would get it: nobody on that list has at least {pamt(SURPRISE_MIN_BALANCE)} right now.")
         return True
-    cost, balance = plan["amt"] * len(ok), POINTS.points(author.id)
+    cost, balance = plan["amt"] * len(others), POINTS.points(author.id)
     if cost > balance:
-        await say(f"❌ It would cost {pamt(plan['amt'])} × {len(ok)} people = **{pamt(cost)}** and you have {pamt(balance)}.")
+        await say(f"❌ It would cost {pamt(plan['amt'])} × {len(others)} people = **{pamt(cost)}** and you have {pamt(balance)}.")
         return True
     if not (await _sg_channel(RESET_ANNOUNCE_CHANNEL_ID)):
         await say("❌ I can't reach the announcement channel right now, so I won't start. Tell a manager.")
@@ -14240,8 +14857,9 @@ async def _handle_surprise_message(message: discord.Message, word: str) -> bool:
     view = SurpriseConfirmView(author.id, plan)
     view.ctx = (ok, low, cost, balance)
     sent = await say("👀 **Preview** — nothing has been sent yet. Press **Confirm** to send it, or **Cancel**.", embeds=_sg_preview(plan, author.id, ok, low, cost, balance, view.hours), view=view)
+    view.message = sent or None
     if sent:
-        await log_event(f"🎅 `?surprise` preview shown to <@{author.id}>: {pamt(plan['amt'])} each, theme `{plan['theme']}`, {len(ok)} people.")
+        await log_event(f"🎅 `?surprise` preview shown to <@{author.id}>: {pamt(plan['amt'])} each, theme `{plan['theme']}`, {len(others)} people.")
     return True
 
 
