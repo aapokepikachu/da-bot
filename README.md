@@ -1339,3 +1339,43 @@ The automated tests can't see real Discord, so run this short list on the live s
 - `/firstmessage` needs the **Read Message History** permission; without it, it replies with a clear "I don't have permission" message rather than failing silently.
 - The `/join` cooldown (30s per user) and `?send`'s message-delete step both need no persistence — they're either in-memory or one-shot actions.
 - On Render's Free plan, expect spin-down after ~15 minutes of inactivity and a slower "cold start" reconnect afterward — a Render platform limitation, not a bug in the bot.
+
+## 33. Surprise (anonymous gifts + "find the giver" game)
+
+A hidden feature for people a manager allows. They secretly give the **same amount of their own points** to everybody (or to named people). Everything is typed **in a DM with Milo**. If a command is typed in a server channel, Milo deletes it at once and answers in DMs, so the giver is never seen.
+
+**Commands (all hidden, nothing shows in the public help)**
+
+| Command | Who | What it does |
+|---|---|---|
+| `?eventgive @name` | Manager | Lets that person use `?surprise`. Milo DMs them "use `?shelp`". Replies come by DM. |
+| `?eventgive remove @name` / `list` | Manager | Takes it away (also cancels their surprise if it has not started) / shows who has it. |
+| `?surprise <points each> "<message>" <yes/no> [theme] [at DATE TIME \| in 2h] <everyone \| specific names>` | Giver or manager | Shows a **preview** (how the DM and the announcement will look, the cost, who gets it), then **Confirm / Cancel**. |
+| `?surprise status` / `cancel` | Giver | See it / cancel it before it starts. |
+| `?surprise stop` | Manager | Ends the running surprise now (gifts stay given, no bonus is paid, points are visible again). |
+| `?shelp` | Giver or manager | A guide for beginners with a Christmas example scheduled for 25 Dec 00:00 and one without a schedule. |
+
+Example: `?surprise 100 "Merry Christmas!" yes xmas at 2026-12-25 00:00 everyone`
+
+**What happens**
+- Needs `RESET_ANNOUNCE_CHANNEL_ID` (the announcement, with `@everyone` for `everyone`, or mentions of the named people for `specific`). The voting message goes to `LOTTERY_CHANNEL_ID` (falls back to the announcement channel).
+- Only people with at least `SURPRISE_MIN_BALANCE` (50) points get a gift. The giver, bots and frozen players never do. Managers get it too but cannot vote.
+- Cost = points each x number of people. It is taken **when the surprise starts** (so a scheduled one is checked again then, and cancelled with a DM to the giver if they can no longer pay). It is a pure transfer: no points are created, and it is not "earned".
+- Every recipient gets a DM (one every 2 seconds; people with DMs closed still get the points and the announcement). The giver gets a report.
+- Themes: `xmas` ("The Santa has given you +100 ...") and `general` ("The surprise giver gave you +100 ..."). More themes = one entry in `SURPRISE_THEMES`.
+- `specific` names: Milo makes short names (`archo`, `kiki`; duplicates become `archo2`). The 👥 **Names** button (only for allowed people) lists them. A username, a pasted `<@id>` or a user id also works.
+- `at 2026-12-25 00:00` uses `LIMIT_RESET_TZ`; `in 2h30m` / `1d`. At most 60 days ahead. Only **one** surprise can wait or run at a time.
+
+**The game (`yes`)**
+- Milo posts "Find the person who gave you this surprise to get +30 more!" in the announcement and in every DM, and a voting message with a **user-select menu** (real names, no 10-option poll limit). The giver picks the voting time with buttons in the preview (1h, 6h, 12h, **24h default**, 48h).
+- One vote each, can't be changed (asks "Lock my vote?" first). Only recipients who are not managers can vote. You can vote for anyone, so managers appear as options.
+- While it runs, **other people's points are hidden**: `/points @other`, the "Richest" part of `/leaderboard`, `/inspect` cards, Gamblin result lists and the balance in `/slots` footers. Your own `/points` still shows. It ends at the reveal, by `?surprise stop`, or by a hard time limit (voting time + 6m40s + 1 hour), so a crash can never hide points forever.
+- When voting closes: the result (vote counts by name, how many guessed right), then "...and the real Santa was...", and after **6 minutes 40 seconds** "It was @giver". Every right guess gets `SURPRISE_BONUS_PERCENT` (30)% of the gift **from Milo** (not from the giver). It is recorded in the economy ledger (`?economy`, "Surprise find-the-giver bonus").
+
+**Log:** every step (permission, preview, confirm, start, DM report, each vote, result, reveal, stop) goes to `LOG_CHANNEL_ID`, which only managers should see.
+
+**Settings (all optional):** `SURPRISE_MIN_BALANCE` (50), `SURPRISE_BONUS_PERCENT` (30), `SURPRISE_MAX_AMOUNT` (100000 per person).
+
+**Data:** Redis hash `milo:surprise` (`g:<user id>` = allowed givers, `event` = the one waiting/running surprise, deleted when it ends). It is saved at every step, survives a restart (`_sg_resume`), and is part of `?backup` / `?restore` (givers are added, a running event is restored only if none is running).
+
+**Not verified on real Discord:** the preview and DM layout, the user-select voting menu, DM delivery, and timing. Run the smoke test: grant yourself, run a `no` gift to one test account, then a `yes` one with the 1h button.
