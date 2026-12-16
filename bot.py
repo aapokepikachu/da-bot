@@ -98,6 +98,21 @@ PTS_EMOJI = _parse_emoji(os.getenv("POINTS_EMOJI", ""))
 PTS_CAP = PTS_NAME[:1].upper() + PTS_NAME[1:]          # for the start of a sentence / a title
 
 
+# ---------------------------------------------------------------------------
+# The game token ("Golden Paw"): its NAME and EMOJI come from the environment so you can rename it any time.
+#   HOST_TOKEN_NAME          singular, default "Golden Paw"        HOST_TOKEN_NAME_PLURAL  optional (otherwise "s" is added)
+#   HOST_TOKEN_EMOJI         a custom emoji ID, a <:name:id> or a normal emoji. Default 🐾
+# ---------------------------------------------------------------------------
+HOST_TOKEN_NAME = " ".join(os.getenv("HOST_TOKEN_NAME", "").split())[:24] or "Golden Paw"
+HOST_TOKEN_NAME_PLURAL = " ".join(os.getenv("HOST_TOKEN_NAME_PLURAL", "").split())[:26] or HOST_TOKEN_NAME + "s"
+HOST_TOKEN_EMOJI = _parse_emoji(os.getenv("HOST_TOKEN_EMOJI", "")) or "🐾"
+
+
+def tname(n: int) -> str:
+    """'1 Golden Paw', '2 Golden Paws'."""
+    return f"{n:,} {HOST_TOKEN_NAME if n == 1 else HOST_TOKEN_NAME_PLURAL}"
+
+
 def pname(n: int = 2) -> str:
     """The currency's name for this amount: '1 chip', '5 chips'."""
     return PTS_ONE if n == 1 else PTS_NAME
@@ -130,7 +145,7 @@ CAT_API_KEY = os.getenv("CAT_API_KEY", "").strip()
 GROQ_API_KEY = os.getenv("GROQ_API_KEY", "").strip()
 # When this process started, for the uptime line in /ping.
 START_TIME = time.time()
-BOT_VERSION = "v7.5"                                 # shown by ?status; bump it when you deliver a new zip
+BOT_VERSION = "v7.6"                                 # shown by ?status; bump it when you deliver a new zip
 
 # Optional: channels where /ask is allowed, as comma-separated channel IDs
 # (e.g. ASK_CHANNEL_IDS=111111111111111111,222222222222222222). Lets you keep
@@ -536,6 +551,9 @@ class MiloClient(discord.Client):
         drops_task = asyncio.create_task(_drops_resume())              # carries on Present Drops that were running before a restart
         _background_tasks.add(drops_task)
         drops_task.add_done_callback(_background_tasks.discard)
+        host_task = asyncio.create_task(_host_loop())                  # starts player-hosted games (/host) when the table is free
+        _background_tasks.add(host_task)
+        host_task.add_done_callback(_background_tasks.discard)
         surprise_task = asyncio.create_task(_sg_resume())              # carries on a surprise that was waiting or running before a restart
         _background_tasks.add(surprise_task)
         surprise_task.add_done_callback(_background_tasks.discard)
@@ -5174,6 +5192,7 @@ class GamblinSession:
     NAME = "Gamblin"
     EMOJI = "🎰"
     JOIN_ID = "gmb:join"
+    hosted_by = 0                        # the player's id when a player hosts this game with a game token (/host); such a game is not "today's game"
 
     @property
     def total_rounds(self) -> int:
@@ -5191,7 +5210,7 @@ class GamblinSession:
             if p.played:
                 POINTS.record_session(p.uid, self.NAME, p.net, p.best_win, p.wagered)
                 found = _game_by_name(self.NAME)                                # by the session's own name (the Slots game calls itself "Gamblin")
-                kind = found[0] if found else None
+                kind = found[0] if (found and not self.hosted_by) else None      # a hosted game still counts as "a Gamblin game", but not as today's game
                 EXTRAS.quest_progress(p.uid, "gamblin", kind=kind)
                 EXTRAS.quest_progress(p.uid, "gamblin_wagered", p.wagered)
                 if p.net > 0:
@@ -7731,22 +7750,34 @@ def _clear_gamblin(session) -> None:
         GAMBLIN = None
 
 
-async def _start_gamblin(kind: str, manager_id: int, daily_id: str | None = None):
+async def _start_gamblin(kind: str, manager_id: int, daily_id: str | None = None, host_id: str | None = None):
     """Start a game. Returns (channel, error_text). daily_id marks a game from the daily schedule, so the
-    next one is announced when this one ends."""
+    next one is announced when this one ends. host_id marks a game a player hosts with a game token (/host)."""
     global GAMBLIN
     channel, err = await _gamblin_preflight()
     if err:
         return None, err
+    if GAMBLIN is not None:                                        # (the preflight can wait on Discord: another loop may have started one meanwhile)
+        return None, f"{GAMBLIN.EMOJI} {GAMBLIN.NAME} is already running."
     emoji, name, cls = GAMBLIN_GAMES[kind]
     GAMBLIN = cls(channel, manager_id)
+    if host_id:
+        GAMBLIN.hosted_by = manager_id                              # set before the game starts: it must never count as "today's game"
     GAMBLIN.task = asyncio.create_task(GAMBLIN.run())
     _background_tasks.add(GAMBLIN.task)
     GAMBLIN.task.add_done_callback(_background_tasks.discard)
     GAMBLIN.task.add_done_callback(lambda _t, _s=GAMBLIN: _clear_gamblin(_s))   # safety net: the flag ALWAYS clears
     if daily_id:
         GAMBLIN.task.add_done_callback(lambda _t, _s=GAMBLIN, _id=daily_id: _daily_game_ended(_s, _id))
-    await log_event(f"{emoji} {name} started " + ("by the daily schedule" if daily_id else f"by <@{manager_id}>") + f" in {channel.mention}.")
+    if host_id:
+        GAMBLIN.task.add_done_callback(lambda _t, _s=GAMBLIN: _host_game_ended(_s))
+    await log_event(f"{emoji} {name} started " + ("by the daily schedule" if daily_id else f"hosted by <@{manager_id}>" if host_id else f"by <@{manager_id}>") + f" in {channel.mention}.")
+    if host_id:
+        try:
+            await channel.send(f"{HOST_TOKEN_EMOJI} <@{manager_id}> is hosting this {emoji} **{name}** with a {HOST_TOKEN_NAME}! "
+                               f"The host earns {pamt(HOST_REWARD_PER_PLAYER)} for every other player who joins.", allowed_mentions=discord.AllowedMentions.none())
+        except discord.HTTPException:
+            pass
     return channel, None
 
 
@@ -8296,6 +8327,35 @@ def _clean_drop(raw) -> dict | None:
         return None
 
 
+def _clean_hp_tok(raw) -> dict | None:
+    try:
+        d = json.loads(raw) if isinstance(raw, str) else raw
+        return {"w": str(d["w"])[:10], "f": max(0, min(99, int(d.get("f") or 0))), "q": 1 if d.get("q") else 0, "p": max(0, min(9999, int(d.get("p") or 0)))}
+    except (KeyError, TypeError, ValueError, AttributeError):
+        return None
+
+
+def _clean_hp_entry(raw) -> dict | None:
+    try:
+        d = json.loads(raw) if isinstance(raw, str) else raw
+        if d["kind"] not in GAMBLIN_GAMES or int(d["by"]) < 1:
+            return None
+        return {"id": str(d["id"])[:20], "by": int(d["by"]), "kind": str(d["kind"]), "ts": int(d["ts"]), "at": int(d.get("at") or 0),
+                "src": "paid" if d.get("src") == "paid" else "free", "wk": str(d.get("wk") or "")[:10], "tries": max(0, int(d.get("tries") or 0))}
+    except (KeyError, TypeError, ValueError, AttributeError):
+        return None
+
+
+def _clean_hp_meta(raw) -> dict | None:
+    try:
+        d = json.loads(raw) if isinstance(raw, str) else raw
+        days = d.get("days") if isinstance(d.get("days"), dict) else {}
+        return {"last": max(0, int(d.get("last") or 0)),
+                "days": {str(k)[:10]: max(0, min(99, int(v))) for k, v in days.items() if re.fullmatch(r"\d{4}-\d{2}-\d{2}", str(k))}}
+    except (TypeError, ValueError, AttributeError):
+        return None
+
+
 def _clean_surprise(raw) -> dict | None:
     """A saved ?surprise event, checked field by field (also used for backups). None when it can't be trusted."""
     try:
@@ -8369,6 +8429,12 @@ def _validate_extras(raw) -> dict:
         out["bonus_events"] = {str(i)[:20]: e for i, v in b.items() if (e := _clean_bonus_event(v))}
     if (b := block("drops", limit=50)) is not None:
         out["drops"] = {str(i)[:20]: d for i, v in b.items() if (d := _clean_drop(v))}
+    if (b := block("host", limit=20)) is not None:
+        toks = b.get("tokens") if isinstance(b.get("tokens"), dict) else {}
+        queue = b.get("queue") if isinstance(b.get("queue"), dict) else {}
+        out["host"] = {"tokens": {str(u): r for u, v in list(toks.items())[:5000] if str(u).isdigit() and (r := _clean_hp_tok(v))},
+                       "queue": {str(i): e for i, v in list(queue.items())[:20] if (e := _clean_hp_entry(v))},
+                       "meta": _clean_hp_meta(b.get("meta"))}
     if (b := block("surprise", limit=10)) is not None:
         gv = b.get("givers") if isinstance(b.get("givers"), dict) else {}
         out["surprise"] = {"givers": {str(u): {"by": int((v or {}).get("by") or 0) if isinstance(v, dict) else 0, "t": int((v or {}).get("t") or 0) if isinstance(v, dict) else 0}
@@ -8419,7 +8485,7 @@ def _extras_summary(data: dict) -> str:
     ex = ex or {}
     bits = [f"{len(ex.get('codes', {}))} redeem codes", f"{len(ex.get('limited', {}))} limited-shop items", f"{len(ex.get('history', []))} past seasons" + (" + the current season" if ex.get("season") else ""),
             f"{len(set(ex.get('fav', {})) | set(ex.get('color', {})) | set(ex.get('opts', {})))} profiles", f"{len(ex.get('quests', {}))} quest records",
-            f"{len(ex.get('drops', {}))} drops, {len(ex.get('bonus_events', {}))} bonus events, {len((ex.get('surprise') or {}).get('givers', {}))} surprise givers", f"{sum(len(u) for d in (lot or {}).get('tickets', {}).values() for u in d.values())} lottery tickets"]
+            f"{len(ex.get('drops', {}))} drops, {len(ex.get('bonus_events', {}))} bonus events, {len((ex.get('surprise') or {}).get('givers', {}))} surprise givers, {len((ex.get('host') or {}).get('tokens', {}))} game-token records", f"{sum(len(u) for d in (lot or {}).get('tickets', {}).values() for u in d.values())} lottery tickets"]
     return "• Also: " + ", ".join(bits) + ". These are **added or overwritten** (nothing newer is deleted); the season, its history, today's game schedule and slot packs are **replaced**; economy counters only go up.\n"
 
 
@@ -9347,21 +9413,25 @@ CATALOG: dict[str, dict] = {
     "daily_gift": {"cat": "daily", "name": "Milo's Gift Box", "price": 30_000, "listed": True, "blurb": "A clean gift card with Milo on it."},
     "daily_christmas": {"cat": "daily", "name": "Christmas Morning", "price": None, "listed": False, "season": "Christmas", "blurb": "A gift under the tree, in festive red."},
     "daily_newyear": {"cat": "daily", "name": "Happy New Year 2027", "price": None, "listed": False, "season": "New Year", "blurb": "A celebratory 2027 card in gold."},
+    "quick_christmas": {"cat": "quick", "name": "Wrapping Paper", "price": None, "listed": False, "season": "Christmas", "blurb": "Every spin gift-wrapped, with a snowflake on every win."},
     # --- Gamblin win card ---
     "win_champion": {"cat": "win", "name": "Champion Banner", "price": 15_000, "listed": True, "blurb": "A golden banner for the winner."},
     "win_fireworks": {"cat": "win", "name": "Fireworks", "price": 30_000, "listed": True, "blurb": "Light up the whole channel."},
     "win_legend": {"cat": "win", "name": "Hall of Legends", "price": 50_000, "listed": True, "blurb": "Your stats and records, in gold."},
+    "win_christmas": {"cat": "win", "name": "Santa's Sleigh", "price": None, "listed": False, "season": "Christmas", "blurb": "The sleigh stops right at the winner's door."},
     # --- 777 announcement styles ---
     "jp777_neon": {"cat": "jackpot", "name": "Neon Overload", "price": 12_000, "listed": True, "blurb": "The arcade lights up for your 777."},
     "jp777_vault": {"cat": "jackpot", "name": "Vault Cracker", "price": 18_000, "listed": True, "blurb": "You cracked the vault. Steel and gold."},
     "jp777_royal": {"cat": "jackpot", "name": "Royal Decree", "price": 25_000, "listed": True, "blurb": "The House issues a formal decree."},
     "jp777_cosmic": {"cat": "jackpot", "name": "Supernova", "price": 40_000, "listed": True, "blurb": "Milo watches a star explode for you."},
+    "jp777_christmas": {"cat": "jackpot", "name": "Ho Ho 777", "price": None, "listed": False, "season": "Christmas", "blurb": "The best present under the tree is a triple seven."},
     # --- /inspect cards (these used to be the five profile titles; the old title_* ids are aliases, see _ITEM_ALIASES) ---
     "card_lucky_paw": {"cat": "inspect", "name": "Lucky Paw", "price": 2_500, "listed": True, "blurb": "Clover green, a lucky-charm header and tidy stat lines."},
     "card_night_owl": {"cat": "inspect", "name": "Night Owl", "price": 5_000, "listed": True, "blurb": "Midnight indigo with moon and stars."},
     "card_high_roller": {"cat": "inspect", "name": "High Roller", "price": 8_000, "listed": True, "blurb": "A casino ledger: red felt, monospaced numbers."},
     "card_yarn_tycoon": {"cat": "inspect", "name": "Yarn Tycoon", "price": 15_000, "listed": True, "blurb": "A gold balance sheet with a big portrait."},
     "card_jackpot_hunter": {"cat": "inspect", "name": "Jackpot Hunter", "price": 20_000, "listed": True, "blurb": "A neon 777 scoreboard for jackpot chasers."},
+    "card_christmas": {"cat": "inspect", "name": "Winter Wonderland", "price": None, "listed": False, "season": "Christmas", "blurb": "Snow, red and green, and a Christmas tree on top."},
     # --- player tags (redeem-only; ?newplayertag makes one-off custom tags, see custom_tag_id) ---
     "tag_zealous": {"cat": "tag", "name": "Zealous", "price": None, "listed": False, "emoji": "❤️‍🔥", "blurb": "A fiery badge for the truly devoted."},
     # --- player tags (sold; deliberately very expensive) ---
@@ -9618,6 +9688,7 @@ EXTRA_KEY_BONUS = "milo:bonusevents"          # HASH event id -> JSON of a runni
 EXTRA_KEY_DROPS = "milo:drops"                 # HASH drop id -> JSON of a running Present Drop (deleted when it ends)
 EXTRA_KEY_DROP_CLAIMED = "milo:drop:claimed:"  # SET <drop id>: user ids that already grabbed it (deleted when it ends)
 EXTRA_KEY_SURPRISE = "milo:surprise"          # HASH "g:<user id>" = JSON of a person allowed to use ?surprise, "event" = JSON of the ONE waiting/running surprise (deleted when it is over)
+EXTRA_KEY_HOST = "milo:host"                  # HASH "t:<user id>" = game token record, "q:<id>" = a booked hosted game, "meta" = last start + games per day
 EXTRA_KEY_OPTS = "milo:profile:opts"          # HASH user id -> JSON {"bio","hide","av","hex","feat","div","emo","seasons"} (see _clean_profile_opts); absent = defaults
 
 # Permanent default codes. They live in code (so they can never be lost or expire) and
@@ -9697,6 +9768,10 @@ class ExtraData:
         self.drops: dict[str, dict] = {}                 # running Present Drops: id -> {"g","ch","msg","amt","end","theme","text","by"}
         self.drop_claimed: dict[str, set[int]] = {}      # drop id -> user ids that grabbed it
         self._drop_lock = asyncio.Lock()
+        self.tokens: dict[int, dict] = {}                # game tokens (see "🐾 HOST"): user id -> {"w": ISO week, "f": free left, "q": weekly-quest bonus given 0/1, "p": bought}
+        self.hosts: dict[str, dict] = {}                 # booked player-hosted games that have not started yet: id -> {"id","by","kind","ts","at","src","wk","tries"}
+        self.host_meta: dict = {"last": 0, "days": {}}   # when the last hosted game started, and how many started per day
+        self._hp_lock = asyncio.Lock()
         self.sg_givers: dict[int, dict] = {}             # people a manager allowed to use ?surprise: user id -> {"by", "t"}
         self.surprise: dict | None = None                # the ONE surprise that is waiting (scheduled) or running (see _clean_surprise)
         self._sg_lock = asyncio.Lock()
@@ -9826,6 +9901,7 @@ class ExtraData:
         await self._load_drops(store)
         await self._load_bonus_events(store)
         await self._load_surprise(store)
+        await self._load_host(store)
         await self._load_econ_and_quests(store)
         self.ready = True
 
@@ -10009,6 +10085,8 @@ class ExtraData:
             self.econ_add("in", "quests", total)
             self._quest_dirty.add(uid)
             await self._save_quest(uid)
+        if len(rec.get("wc") or []) >= HOST_TOKEN_QUEST_NEED and await self.tok_quest_bonus(uid):       # claimed enough weekly quests: one more token
+            lines.append(f"{HOST_TOKEN_EMOJI} **+1 {HOST_TOKEN_NAME}** — host your own game with `/host`!")
         return total, lines
 
     async def _load_bonus_events(self, store) -> None:
@@ -10060,6 +10138,7 @@ class ExtraData:
             "packs": json.loads(json.dumps(self.packs)),
             "bonus_events": {i: dict(e) for i, e in self.bonus_events.items()},
             "drops": {i: dict(d, claimed=sorted(self.drop_claimed.get(i, ()))) for i, d in self.drops.items()},
+            "host": {"tokens": {str(u): dict(r) for u, r in self.tokens.items()}, "queue": json.loads(json.dumps(self.hosts)), "meta": json.loads(json.dumps(self.host_meta))},
             "surprise": {"givers": {str(u): dict(v) for u, v in self.sg_givers.items()}, "event": json.loads(json.dumps(self.surprise)) if self.surprise else None},
             "quests": {str(u): json.loads(json.dumps(r)) for u, r in self.quests.items()},
             "econ": dict(self.econ),
@@ -10114,6 +10193,29 @@ class ExtraData:
                     self.drop_claimed.setdefault(drop_id, set()).update(claimed)
                     for i in range(0, len(claimed), 500):
                         cmds.append(["SADD", EXTRA_KEY_DROP_CLAIMED + drop_id, *[str(u) for u in sorted(claimed)[i:i + 500]]])
+            hp = data.get("host") or {}
+            for uid_s, rec in (hp.get("tokens") or {}).items():                                       # tokens: a bought one is never lost; spent free ones stay spent
+                uid = int(uid_s)
+                mine = self.tokens.get(uid)
+                if mine is None:
+                    self.tokens[uid] = rec
+                elif rec["p"] > mine["p"]:
+                    mine["p"] = rec["p"]
+                else:
+                    continue
+                cmds.append(["HSET", EXTRA_KEY_HOST, f"t:{uid}", json.dumps(self.tokens[uid], separators=(",", ":"))])
+                counts["game tokens"] = counts.get("game tokens", 0) + 1
+            for hid, entry in (hp.get("queue") or {}).items():
+                if hid not in self.hosts and entry["ts"] > now - HOST_LATE_SECONDS:
+                    self.hosts[hid] = entry
+                    cmds.append(["HSET", EXTRA_KEY_HOST, f"q:{hid}", json.dumps(entry, separators=(",", ":"))])
+                    counts["hosted games waiting"] = counts.get("hosted games waiting", 0) + 1
+            meta = hp.get("meta")
+            if isinstance(meta, dict):
+                self.host_meta["last"] = max(self.host_meta["last"], meta["last"])
+                for day, n in meta["days"].items():
+                    self.host_meta["days"][day] = max(self.host_meta["days"].get(day, 0), n)
+                cmds.append(["HSET", EXTRA_KEY_HOST, "meta", json.dumps(self.host_meta, separators=(",", ":"))])
             sg = data.get("surprise") or {}
             for uid_s, info in (sg.get("givers") or {}).items():                                       # people allowed to use ?surprise are added, never removed
                 if int(uid_s) not in self.sg_givers:
@@ -10155,6 +10257,123 @@ class ExtraData:
                 except StoreError:
                     logger.warning("Couldn't delete bonus event %s from the database (it is stopped anyway).", event_id)
             return dict(event, id=event_id)
+
+    # ---- 🐾 Game tokens and hosted games (see "🐾 HOST" below) ---------------------------------------------
+    async def _load_host(self, store) -> None:
+        tokens, queue, meta = {}, {}, None
+        for field_name, raw in _flat_pairs(await store._cmd("HGETALL", EXTRA_KEY_HOST)):
+            field_name = str(field_name)
+            if field_name.startswith("t:") and field_name[2:].isdigit():
+                if (rec := _clean_hp_tok(raw)) is not None:
+                    tokens[int(field_name[2:])] = rec
+            elif field_name.startswith("q:"):
+                if (entry := _clean_hp_entry(raw)) is not None:
+                    queue[field_name[2:]] = entry
+            elif field_name == "meta":
+                meta = _clean_hp_meta(raw)
+        self.tokens.update(tokens)
+        for hid, entry in queue.items():
+            self.hosts.setdefault(hid, entry)
+        if meta:
+            self.host_meta = meta
+
+    async def _hp_cmd(self, *args) -> str | None:
+        if self.store is None:
+            return None
+        try:
+            await self.store._cmd(*args)
+        except StoreError as exc:
+            return str(exc)
+        return None
+
+    def tok_counts(self, uid: int) -> tuple[int, int]:
+        """(free tokens left this week, bought tokens). Free ones come back every ISO week and do not pile up; bought ones never expire."""
+        r = self.tokens.get(uid)
+        if r is None:
+            return HOST_TOKEN_FREE, 0
+        return (r["f"] if r["w"] == _week_id(_day_info()[0]) else HOST_TOKEN_FREE), r["p"]
+
+    def _tok_edit(self, uid: int) -> dict:
+        wk = _week_id(_day_info()[0])
+        r = self.tokens.get(uid)
+        if r is None or r["w"] != wk:
+            r = {"w": wk, "f": HOST_TOKEN_FREE, "q": 0, "p": r["p"] if r else 0}
+            self.tokens[uid] = r
+        return r
+
+    async def _tok_save(self, uid: int) -> str | None:
+        return await self._hp_cmd("HSET", EXTRA_KEY_HOST, f"t:{uid}", json.dumps(self.tokens[uid], separators=(",", ":")))
+
+    async def tok_spend(self, uid: int) -> tuple[str, str] | None:
+        """Takes one token (a free one first, since it expires on Sunday). Returns (source, week), None when there is none.
+        Raises StoreError when it could not be saved (then nothing was taken)."""
+        async with self._hp_lock:
+            free, paid = self.tok_counts(uid)
+            if free <= 0 and paid <= 0:
+                return None
+            r = self._tok_edit(uid)
+            src = "free" if r["f"] > 0 else "paid"
+            r["f" if src == "free" else "p"] -= 1
+            err = await self._tok_save(uid)
+            if err:
+                r["f" if src == "free" else "p"] += 1
+                raise StoreError(err)
+            return src, r["w"]
+
+    async def tok_refund(self, uid: int, src: str, week: str) -> None:
+        """Gives a token back (a cancelled booking). A free one only counts in the week it was taken; later it becomes a bought one."""
+        async with self._hp_lock:
+            r = self._tok_edit(uid)
+            if src == "free" and week == r["w"]:
+                r["f"] += 1
+            else:
+                r["p"] += 1
+            err = await self._tok_save(uid)
+            if err:
+                logger.warning("Couldn't save a refunded game token: %s", err)
+
+    async def tok_add_paid(self, uid: int, n: int = 1) -> None:
+        async with self._hp_lock:
+            r = self._tok_edit(uid)
+            r["p"] += n
+            err = await self._tok_save(uid)
+            if err:
+                r["p"] -= n
+                raise StoreError(err)
+
+    async def tok_quest_bonus(self, uid: int) -> bool:
+        """The one extra free token of a week (for claiming weekly quests). False when it was already given."""
+        async with self._hp_lock:
+            r = self._tok_edit(uid)
+            if r["q"]:
+                return False
+            r["q"], r["f"] = 1, r["f"] + 1
+            err = await self._tok_save(uid)
+            if err:
+                r["q"], r["f"] = 0, r["f"] - 1
+                logger.warning("Couldn't save the weekly game token: %s", err)
+                return False
+            return True
+
+    async def host_put(self, entry: dict) -> str | None:
+        err = await self._hp_cmd("HSET", EXTRA_KEY_HOST, f"q:{entry['id']}", json.dumps(entry, separators=(",", ":")))
+        if not err:
+            self.hosts[entry["id"]] = entry
+        return err
+
+    async def host_drop(self, hid: str) -> None:
+        self.hosts.pop(hid, None)
+        err = await self._hp_cmd("HDEL", EXTRA_KEY_HOST, f"q:{hid}")
+        if err:
+            logger.warning("Couldn't delete a hosted-game booking from the database: %s", err)
+
+    async def host_meta_save(self) -> None:
+        days = self.host_meta["days"]
+        for old in sorted(days)[:-10]:
+            days.pop(old, None)
+        err = await self._hp_cmd("HSET", EXTRA_KEY_HOST, "meta", json.dumps(self.host_meta, separators=(",", ":")))
+        if err:
+            logger.warning("Couldn't save the hosted-game counters: %s", err)
 
     # ---- 🎅 Surprise (see "🎅 SURPRISE" below) ------------------------------------------------------
     async def _load_surprise(self, store) -> None:
@@ -10726,6 +10945,10 @@ def _render_batch(style: str, spins: list[dict], result: str, footer: str,
         rows = _clip_lines([f"{'🟩' if sp['payout'] else '⬛'} `{sp['n']:>2}` {' '.join(sp['reels'])}"
                             + (f" **+{sp['payout']}**" if sp["payout"] else "") + _spin_mark(sp) for sp in spins], 3600)
         e = discord.Embed(title=f"📊 Scoreboard — {span if multi else f'{n} spins'}", description="\n".join(rows), color=_rgb(0, 200, 150))
+    elif style == "quick_christmas":
+        rows = _clip_lines([f"{'🎁' if sp['payout'] else '🎄'} `{sp['n']:>2}` {' '.join(sp['reels'])}"
+                            + (f" ❄️ **+{sp['payout']}**" if sp["payout"] else "") + _spin_mark(sp) for sp in spins], 3600)
+        e = discord.Embed(title=f"🎁 Wrapping Paper — {span if multi else f'{n} spins'}", description="\n".join(rows), color=_rgb(200, 30, 45))
     elif style == "quick_galaxy":
         cells = [(f"✨[{''.join(sp['reels'])}]✨" if sp["payout"] else f"[{''.join(sp['reels'])}]") + ("🍀" if sp["pity"] == "soft" else "🎯" if sp["pity"] == "jackpot" else "")
                  for sp in spins]
@@ -10834,6 +11057,11 @@ def _render_win_card(style: str, uid: int, game: str, net: int, best_win: int, r
                           description=f"`✦ ✧ ✦ ✧ ✦ ✧ ✦ ✧ ✦ ✧ ✦`\n🔥 {who} set **{game}** ablaze\n\n## +{pfmt(net)}\n`✧ ✦ ✧ ✦ ✧ ✦ ✧ ✦ ✧ ✦ ✧`")
         stats(e)
         e.set_footer(text="Somebody call the fire brigade 🧯")
+    elif style == "win_christmas":
+        e = discord.Embed(title="🎅  H O  H O  H O  🎅", color=_rgb(200, 30, 45),
+                          description=f"`❄ ✦ ❄ ✦ ❄ ✦ ❄ ✦ ❄ ✦ ❄`\n🛷 Santa's sleigh stopped at {who} after **{game}**\n\n## +{pfmt(net)}\n`✦ ❄ ✦ ❄ ✦ ❄ ✦ ❄ ✦ ❄ ✦`")
+        stats(e)
+        e.set_footer(text="Merry Christmas from Milo 🎄")
     elif style == "win_legend":
         e = discord.Embed(title="✨  LEGENDARY WIN  ✨", color=_rgb(212, 175, 55),
                           description=f"```\n   ♛   L E G E N D   ♛\n```\n> {who} conquered **{game}**\n> \n> ## +{pfmt(net)}")
@@ -10861,6 +11089,9 @@ def _render_jackpot(style: str, uid: int, payout: int, pity: str) -> tuple[str |
     elif style == "jp777_royal":
         e = discord.Embed(title="♛  ROYAL DECREE  ♛", color=_rgb(255, 200, 0),
                           description=f"*By order of the House, {who} is awarded*\n## +{pfmt(payout)}\n*for the triple seven — 7️⃣7️⃣7️⃣*{note}")
+    elif style == "jp777_christmas":
+        e = discord.Embed(title="🎄  HO HO 777  🎄", color=_rgb(0, 140, 70),
+                          description=f"{who} found the best present under the tree\n```\n🎁 7️⃣ 🎁 7️⃣ 🎁 7️⃣ 🎁\n```\n## +{pfmt(payout)}\n*Santa checked his list twice.* 🎅{note}")
     elif style == "jp777_cosmic":
         e = discord.Embed(title="✦  SUPERNOVA  ✦", color=_rgb(150, 80, 255),
                           description=f"`· ˚ ✦ · ⋆ · ✧ · ˚ ✦ ·`\n{who} hit **7️⃣7️⃣7️⃣** and a star exploded\n## +{pfmt(payout)}\n`· ✧ ˚ · ⋆ ✦ · ˚ · ✧ ·`\n*Milo watches from the nebula.*{note}")
@@ -10951,6 +11182,8 @@ def _shop_home_embed(uid: int) -> discord.Embed:
         name = _CAT_NONE_LABEL[cat] if eq == "classic" else CATALOG[eq]["name"]
         mine = sum(1 for i in owned if CATALOG[i]["cat"] == cat)
         e.add_field(name=f"{emoji} {label}", inline=False, value=f"{blurb}\nEquipped: **{name}** · you own {mine}")
+    free, paid = EXTRAS.tok_counts(uid)
+    e.add_field(name="🧰 Misc", inline=False, value=f"{HOST_TOKEN_EMOJI} {HOST_TOKEN_NAME} — host your own Gamblin game · {pamt(HOST_TOKEN_PRICE)}\nYou have {free} free + {paid} bought")
     e.set_footer(text="Designs are cosmetic only — they never change odds or payouts.")
     return e
 
@@ -11006,12 +11239,18 @@ class ShopHomeView(discord.ui.View):
             b = discord.ui.Button(label=label[:40], emoji=emoji, style=discord.ButtonStyle.primary)
             b.callback = self._open(cat)
             self.add_item(b)
+        misc = discord.ui.Button(label="Misc", emoji="🧰", style=discord.ButtonStyle.primary)
+        misc.callback = self._misc
+        self.add_item(misc)
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         if interaction.user.id != self.owner_id:
             await interaction.response.send_message("Open your own with `/shop` 🐾", ephemeral=True)
             return False
         return True
+
+    async def _misc(self, interaction: discord.Interaction) -> None:
+        await interaction.response.edit_message(embed=_shop_misc_embed(self.owner_id), view=ShopMiscView(self.owner_id))
 
     def _open(self, cat: str):
         async def callback(interaction: discord.Interaction) -> None:
@@ -11176,7 +11415,7 @@ async def shop_slash(interaction: discord.Interaction):
 ECON_IN: dict[str, str] = {
     "slots": "🎰 Slots wins", "daily": "🎁 /daily rewards", "bonus": "🎉 Bonus events", "drops": "🎁 Present Drops", "codes": "🎟️ Redeem codes",
     "quests": "📜 Quests", "gamblin": "🎲 Gamblin wins", "lottery": "🎟️ Lottery prizes and refunds", "manager": "🛠️ Manager grants",
-    "surprise": "🎅 Surprise find-the-giver bonus (paid by Milo)",
+    "surprise": "🎅 Surprise find-the-giver bonus (paid by Milo)", "host": "🐾 Game host rewards (paid by Milo)",
 }
 ECON_OUT: dict[str, str] = {
     "shop": "🛍️ Shop", "packs": "🎰 Bonus spin packs", "fees": "💸 /pay fees (burned)", "insurance": "🛟 Streak insurance",
@@ -11377,7 +11616,7 @@ class QuestView(discord.ui.View):
             return
         total, lines = await EXTRAS.quest_claim(self.owner_id)
         self._build()
-        text = (f"🎁 **Claimed +{pfmt(total)}!** Balance: {pamt(POINTS.points(self.owner_id))}\n" + "\n".join(lines)) if total else "Nothing to claim yet — keep going! 🐾"
+        text = (f"🎁 **Claimed +{pfmt(total)}!** Balance: {pamt(POINTS.points(self.owner_id))}\n" + "\n".join(lines)) if total else ("\n".join(lines) if lines else "Nothing to claim yet — keep going! 🐾")
         await interaction.response.edit_message(content=text, embed=_quest_embed(self.owner_id), view=self)
 
 
@@ -11916,6 +12155,8 @@ INSPECT_DESIGNS: dict[str, dict] = {
                          "divider": "♠️ ♥️ ♦️ ♣️ ♠️ ♥️ ♦️ ♣️", "feat": "balance", "footer": "The house always fears you"},
     "card_yarn_tycoon": {"layout": "list", "color": (255, 196, 0), "title": "🧶  {name}", "head": "## 🧶 YARN TYCOON 🧶", "mark": "🧵",
                          "divider": "━━━━━━━━━━━━━━━━━━", "feat": "earned", "av": "large", "footer": "Built one yarn at a time"},
+    "card_christmas": {"layout": "quote", "color": (196, 30, 58), "title": "🎄  {name}", "head": "## 🎄 Winter Wonderland ❄️", "mark": "❄️",
+                       "divider": "❄️ · · · 🎄 · · · ❄️", "feat": "streak", "footer": "Merry Christmas from Milo"},
     "card_jackpot_hunter": {"layout": "quote", "color": (150, 80, 255), "title": "🎰  {name}", "head": "## 🎰 7️⃣ 7️⃣ 7️⃣ 🎰", "mark": "💎",
                             "divider": "💎 ─────────── 💎", "feat": "bestwin", "footer": "Hunting the next 777"},
 }
@@ -13339,6 +13580,517 @@ async def _handle_manager_command(message: discord.Message, word: str) -> bool:
         return
     return True
 
+
+
+# ---------------------------------------------------------------------------
+# 🐾 HOST: the weekly game token ("Golden Paw") and /host. A player spends one token to run their own Gamblin game, now or at a
+# time they choose, in the normal Gamblin channel.
+#   Tokens: everybody gets HOST_TOKEN_FREE free ones every ISO week (they expire on Sunday), claiming HOST_TOKEN_QUEST_NEED weekly
+#   quests gives one more that week, and /shop -> Misc sells them for HOST_TOKEN_PRICE (bought ones never expire).
+#   Guards: one game at a time (the same slot the daily games use), the daily and manager-scheduled games always go first, a cooldown
+#   between hosted games, a limit of hosted games per day, one booking per player, a short queue. A hosted game is NOT "today's
+#   game" for quests, and the host earns a small reward per player that joined (paid by Milo).
+# ---------------------------------------------------------------------------
+HOST_TOKEN_FREE = 1                                                 # free tokens per week (the weekly quest adds one more)
+HOST_TOKEN_QUEST_NEED = _env_int("HOST_TOKEN_QUEST_NEED", 1)        # weekly quests to claim for the extra token
+HOST_TOKEN_PRICE = _env_int("HOST_TOKEN_PRICE", 1_000_000)          # /shop -> Misc
+HOST_COOLDOWN_MIN = _env_int("HOST_COOLDOWN_MIN", 30)               # minutes between two hosted games (start to start)
+HOST_MAX_PER_DAY = _env_int("HOST_MAX_PER_DAY", 3)                  # hosted games per day, for the whole server
+HOST_REWARD_PER_PLAYER = _env_int("HOST_REWARD_PER_PLAYER", 25)     # the host earns this for every OTHER player who played in the game
+HOST_REWARD_MAX = _env_int("HOST_REWARD_MAX", 250)
+HOST_MAX_QUEUE = 5
+HOST_SLOT_SECONDS = 20 * 60                                         # room a game takes on the table (they last about 10-15 minutes)
+HOST_MAX_DAYS_AHEAD = 7
+HOST_LATE_SECONDS = 3600                                            # a booking that could not start for this long is cancelled and refunded
+_host_lock = asyncio.Lock()
+
+
+def _host_windows(exclude: str | None = None) -> list[tuple[int, int, str]]:
+    """Times the table is already promised: today's daily games, manager-scheduled games and other hosted games."""
+    out = []
+    for g in EXTRAS.daily.get("games", []):
+        if g.get("kind") in GAMBLIN_GAMES and g.get("status") in ("pending", "started"):
+            emoji, name, _ = GAMBLIN_GAMES[g["kind"]]
+            out.append((int(g["ts"]), int(g["ts"]) + HOST_SLOT_SECONDS, f"{emoji} {name} (a daily game)"))
+    for x in POINTS.schedule:
+        if x.get("kind") in GAMBLIN_GAMES:
+            emoji, name, _ = GAMBLIN_GAMES[x["kind"]]
+            out.append((int(x["ts"]), int(x["ts"]) + HOST_SLOT_SECONDS, f"{emoji} {name} (a scheduled game)"))
+    for h in EXTRAS.hosts.values():
+        if h["id"] != exclude:
+            emoji, name, _ = GAMBLIN_GAMES[h["kind"]]
+            out.append((h["ts"], h["ts"] + HOST_SLOT_SECONDS, f"{emoji} {name} (another hosted game)"))
+    return sorted(out)
+
+
+def _host_plan(want: int, exclude: str | None = None) -> tuple[int | None, list[str], str | None]:
+    """When a game wanted at `want` (0 = as soon as possible) can really start. Returns (time, notes, error).
+    It never overlaps another game: if one is in the way, the start moves to right after it and the notes say so."""
+    now = int(time.time())
+    others = [h for h in EXTRAS.hosts.values() if h["id"] != exclude]
+    if len(others) >= HOST_MAX_QUEUE:
+        return None, [], f"The queue is full ({HOST_MAX_QUEUE} hosted games are waiting). Try again later."
+    if want > now + HOST_MAX_DAYS_AHEAD * 86400:
+        return None, [], f"That is too far away (the limit is {HOST_MAX_DAYS_AHEAD} days)."
+    t, notes = max(want, now), []
+    if want <= now and GAMBLIN is not None:
+        notes.append(f"⚠️ {GAMBLIN.EMOJI} **{GAMBLIN.NAME}** is running right now. Yours starts when it is over.")
+    ready_at = EXTRAS.host_meta["last"] + HOST_COOLDOWN_MIN * 60
+    if t < ready_at:
+        notes.append(f"⏳ Hosted games are at least {HOST_COOLDOWN_MIN} minutes apart, so the earliest is <t:{ready_at}:t>.")
+        t = ready_at
+    windows = _host_windows(exclude)
+    moved = False
+    for _ in range(60):
+        clash = next((w for w in windows if w[0] < t + HOST_SLOT_SECONDS and t < w[1]), None)
+        if clash is None:
+            break
+        notes.append(f"⚠️ {clash[2]} is on at <t:{clash[0]}:t>.")
+        t, moved = clash[1], True
+    if moved:
+        notes.append(f"➡️ So yours will start at <t:{t}:t> (<t:{t}:R>).")
+    day = _games_day(t)
+    booked = EXTRAS.host_meta["days"].get(day, 0) + sum(1 for h in others if _games_day(h["ts"]) == day)
+    if booked >= HOST_MAX_PER_DAY:
+        return None, notes, f"{HOST_MAX_PER_DAY} hosted games are already planned for that day (the limit). Pick another day."
+    if t > now + HOST_MAX_DAYS_AHEAD * 86400:
+        return None, notes, f"The first free time is too far away (the limit is {HOST_MAX_DAYS_AHEAD} days)."
+    return t, notes, None
+
+
+def _host_position(ts: int, at: int, exclude: str | None = None) -> int:
+    return 1 + sum(1 for h in EXTRAS.hosts.values() if h["id"] != exclude and (h["ts"], h["at"]) < (ts, at))
+
+
+def _host_blocked(now: float) -> bool:
+    """A daily or manager-scheduled game is due (or about to be): it goes first and hosted games wait."""
+    for g in EXTRAS.daily.get("games", []):
+        if g.get("status") == "pending" and g.get("kind") in GAMBLIN_GAMES and g["ts"] <= now + HOST_SLOT_SECONDS:
+            return True
+    return any(x.get("kind") in GAMBLIN_GAMES and x["ts"] <= now + HOST_SLOT_SECONDS for x in POINTS.schedule)
+
+
+async def _host_book(uid: int, kind: str, want: int) -> tuple[bool, str]:
+    """Take a token and put the game in the queue. Returns (ok, text for the player)."""
+    if not (POINTS.ready and EXTRAS.ready):
+        return False, _POINTS_UNAVAILABLE
+    blocked = frozen_block(uid)
+    if blocked:
+        return False, blocked
+    if kind not in GAMBLIN_GAMES:
+        return False, "That game doesn't exist."
+    async with _host_lock:                                           # planning and booking are one step: two people can't pick the same time
+        if any(h["by"] == uid for h in EXTRAS.hosts.values()):
+            return False, "❌ You already have a hosted game booked. Use `/host` to see it or cancel it (you get your token back)."
+        slot, notes, err = _host_plan(want)
+        if err:
+            return False, "❌ " + err
+        try:
+            spent = await EXTRAS.tok_spend(uid)
+        except StoreError:
+            return False, "❌ I couldn't save that just now. Nothing was taken. Try again in a moment."
+        if spent is None:
+            return False, (f"❌ You have no {HOST_TOKEN_NAME}. You get 1 free every week, one more for claiming a weekly quest in `/quest`, "
+                           f"or you can buy one in `/shop` → Misc.")
+        now = int(time.time())
+        entry = {"id": f"{now:x}{random.randrange(16 ** 3):03x}", "by": uid, "kind": kind, "ts": slot, "at": now, "src": spent[0], "wk": spent[1], "tries": 0}
+        err = await EXTRAS.host_put(entry)
+        if err:
+            await EXTRAS.tok_refund(uid, spent[0], spent[1])
+            return False, "❌ I couldn't save the booking. Your token was given back. Try again in a moment."
+        pos = _host_position(slot, now, exclude=entry["id"])
+    emoji, name, _ = GAMBLIN_GAMES[kind]
+    free, paid = EXTRAS.tok_counts(uid)
+    await log_event(f"🐾 <@{uid}> booked {emoji} {name} ({HOST_TOKEN_NAME}), planned for <t:{slot}:f>, queue position {pos}.")
+    if slot > now + 120:                                             # a game far in the future is announced (no ping)
+        channel = await _gamblin_channel()
+        if channel is not None:
+            try:
+                await channel.send(embed=discord.Embed(title=f"{emoji} {name} is coming!", color=discord.Color.gold(),
+                                                       description=f"<@{uid}> is hosting it with a {HOST_TOKEN_NAME}.\nStarts <t:{slot}:F> (<t:{slot}:R>) in this channel."),
+                                   allowed_mentions=discord.AllowedMentions.none())
+            except discord.HTTPException:
+                logger.warning("Couldn't announce a hosted game", exc_info=True)
+    lines = [f"✅ **Booked!** {emoji} **{name}** is planned for <t:{slot}:f> (<t:{slot}:R>). Queue position: **#{pos}**."]
+    lines += notes
+    lines.append(f"{HOST_TOKEN_EMOJI} I took 1 {HOST_TOKEN_NAME}. You have **{free}** free + **{paid}** bought left.")
+    lines.append(f"🎁 When it ends you earn **{pamt(HOST_REWARD_PER_PLAYER)}** for every other player who joined (up to {pamt(HOST_REWARD_MAX)}). It doesn't count as today's game for quests.")
+    lines.append("Changed your mind? Use `/host` before it starts to cancel and get your token back.")
+    return True, "\n".join(lines)
+
+
+async def _host_cancel_entry(entry: dict, why: str, refund: bool = True) -> None:
+    await EXTRAS.host_drop(entry["id"])
+    if refund:
+        await EXTRAS.tok_refund(entry["by"], entry["src"], entry["wk"])
+    emoji, name, _ = GAMBLIN_GAMES[entry["kind"]]
+    await _sg_dm_user(entry["by"], f"{emoji} Your hosted **{name}** was cancelled: {why}." + (f" Your {HOST_TOKEN_NAME} was given back." if refund else ""))
+    await log_event(f"🐾 Hosted {emoji} {name} by <@{entry['by']}> cancelled: {why}." + (" Token refunded." if refund else ""))
+
+
+async def _run_due_hosts() -> None:
+    if not EXTRAS.hosts or GAMBLIN is not None or not (POINTS.ready and EXTRAS.ready):
+        return
+    now = time.time()
+    entry = min(EXTRAS.hosts.values(), key=lambda h: (h["ts"], h["at"]))
+    if entry["ts"] > now:
+        return
+    if now > entry["ts"] + HOST_LATE_SECONDS:
+        await _host_cancel_entry(entry, "the table stayed busy for too long")
+        return
+    if _host_blocked(now) or now < EXTRAS.host_meta["last"] + HOST_COOLDOWN_MIN * 60:
+        return                                                       # a daily game goes first / the cooldown is not over: wait
+    await EXTRAS.host_drop(entry["id"])                              # removed and saved BEFORE starting, so a restart can't start it twice
+    channel, err = await _start_gamblin(entry["kind"], entry["by"], host_id=entry["id"])
+    if err:
+        entry["tries"] += 1
+        if entry["tries"] >= 5:
+            await EXTRAS.tok_refund(entry["by"], entry["src"], entry["wk"])
+            await _sg_dm_user(entry["by"], f"❌ Your hosted game could not start ({err}). Your {HOST_TOKEN_NAME} was given back.")
+            await log_event(f"🐾 Hosted game of <@{entry['by']}> could not start: {err}. Token refunded.")
+        else:
+            await EXTRAS.host_put(entry)                              # try again on the next tick
+        return
+    EXTRAS.host_meta["last"] = int(now)
+    day = _games_day(int(now))
+    EXTRAS.host_meta["days"][day] = EXTRAS.host_meta["days"].get(day, 0) + 1
+    await EXTRAS.host_meta_save()
+
+
+async def _host_loop() -> None:
+    """Background task: starts the next hosted game when the table is free (checked every 20 seconds)."""
+    await bot.wait_until_ready()
+    while not (POINTS.ready and EXTRAS.ready):
+        await asyncio.sleep(5)
+    while True:
+        await asyncio.sleep(20)
+        try:
+            await _run_due_hosts()
+        except Exception:
+            logger.exception("Hosted-games tick failed")
+
+
+def _host_game_ended(session) -> None:
+    """Done-callback of a hosted game's task (sync): the host's reward."""
+    if getattr(session, "shutting_down", False):
+        return
+    try:
+        task = asyncio.get_running_loop().create_task(_after_host_game(session))
+    except RuntimeError:
+        return
+    _background_tasks.add(task)
+    task.add_done_callback(_background_tasks.discard)
+
+
+async def _after_host_game(session) -> None:
+    host = getattr(session, "hosted_by", 0)
+    if not host or getattr(session, "aborted", False):
+        return
+    n = sum(1 for p in session.players.values() if p.played and p.uid != host)
+    reward = min(HOST_REWARD_MAX, HOST_REWARD_PER_PLAYER * n)
+    if reward <= 0:
+        return
+    POINTS.add_balance(host, reward)                                 # like quest rewards: balance only, not "earned"
+    EXTRAS.econ_add("in", "host", reward)
+    await log_event(f"🐾 Host reward: <@{host}> earned {pamt(reward)} for {n} other player{'s' if n != 1 else ''}.")
+    try:
+        await session.channel.send(f"{HOST_TOKEN_EMOJI} Host reward: <@{host}> earns **{pfmt(reward)}** — {n} other player{'s' if n != 1 else ''} joined!",
+                                   allowed_mentions=discord.AllowedMentions.none())
+    except discord.HTTPException:
+        pass
+
+
+# ---- /host: two windows (pick a game, then when) ---------------------------------------------------------------------------
+class _HostTimeModal(discord.ui.Modal, title="When should it start?"):
+    day = discord.ui.TextInput(label="Date (year-month-day)", placeholder="2026-12-26", min_length=8, max_length=10)
+    clock = discord.ui.TextInput(label="Time (24-hour, hour:minute)", placeholder="20:30", min_length=3, max_length=5)
+
+    def __init__(self, wiz: "HostWizard") -> None:
+        super().__init__()
+        self.wiz = wiz
+        local = datetime.fromtimestamp(self.wiz.when or (int(time.time()) + 3600), _LIMIT_TZ)
+        self.day.default, self.clock.default = local.strftime("%Y-%m-%d"), local.strftime("%H:%M")
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        when = _parse_local_dt(f"{str(self.day.value).strip()} {str(self.clock.value).strip()}")
+        now = int(time.time())
+        if when is None:
+            msg = "❌ I couldn't read that. Use a date like `2026-12-26` and a time like `20:30`. Press the 📅 button to try again."
+        elif when < now + 60:
+            msg = "❌ That time has already passed. Pick a time at least a minute from now."
+        elif when > now + HOST_MAX_DAYS_AHEAD * 86400:
+            msg = f"❌ That is too far away (the limit is {HOST_MAX_DAYS_AHEAD} days)."
+        else:
+            self.wiz.mode, self.wiz.when = "custom", when
+            await self.wiz._show(interaction)
+            return
+        await interaction.response.send_message(msg, ephemeral=True)
+
+
+class HostWizard(discord.ui.View):
+    """/host in two windows: 1) pick the game, 2) start as soon as possible or at a time you choose, then Confirm."""
+
+    def __init__(self, owner_id: int) -> None:
+        super().__init__(timeout=600)
+        self.owner_id = owner_id
+        self.step = "game"
+        self.kind: str | None = None
+        self.mode, self.when = "now", 0
+        self.done = False
+        self._render()
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        return interaction.user.id == self.owner_id
+
+    def current_embed(self) -> discord.Embed:
+        return self._render()
+
+    def _add(self, label: str, cb, row: int, style=discord.ButtonStyle.secondary, emoji: str | None = None, disabled: bool = False) -> None:
+        btn = discord.ui.Button(label=label, style=style, emoji=emoji, row=row, disabled=disabled)
+        btn.callback = cb
+        self.add_item(btn)
+
+    async def _show(self, interaction: discord.Interaction) -> None:
+        await interaction.response.edit_message(content=None, embed=self._render(), view=self)
+
+    async def _cancel(self, interaction: discord.Interaction) -> None:
+        self.done = True
+        self.stop()
+        await interaction.response.edit_message(content="✖️ Cancelled. Nothing was booked and no token was used.", embed=None, view=None)
+
+    def _pick(self, kind: str):
+        async def cb(interaction: discord.Interaction) -> None:
+            self.kind = kind
+            await self._show(interaction)
+        return cb
+
+    def _render(self) -> discord.Embed:
+        self.clear_items()
+        uid = self.owner_id
+        free, paid = EXTRAS.tok_counts(uid)
+        e = discord.Embed(color=discord.Color.gold())
+        e.set_footer(text="Nothing is booked until you press Confirm on the second window.")
+        if self.step == "game":
+            e.title = f"{HOST_TOKEN_EMOJI} Host your own game — window 1 of 2: pick a game"
+            e.description = (
+                f"You have: **{free}** free {HOST_TOKEN_NAME if free == 1 else HOST_TOKEN_NAME_PLURAL} this week + **{paid}** bought.\n\n"
+                "**How it works — please read** 🐾\n"
+                f"• Hosting costs **1 {HOST_TOKEN_NAME}**. Everybody gets **{HOST_TOKEN_FREE} free every week** (it expires on Sunday night), "
+                f"claiming a weekly quest in `/quest` gives **+1 more**, or you can buy one in `/shop` → **Misc** ({pamt(HOST_TOKEN_PRICE)}). Bought ones never expire.\n"
+                "• You pick a game and **when**: right away or at a time you choose. I run it in the Gamblin channel like the daily games.\n"
+                f"• 🎁 **You earn points too:** **{pamt(HOST_REWARD_PER_PLAYER)}** for every OTHER player who joins and plays (up to {pamt(HOST_REWARD_MAX)}). Milo pays it, not the players.\n"
+                "• It does **not** count as \"today's game\" for quests (it still counts for \"play any Gamblin game\").\n"
+                "• Only **one game runs at a time**. If the table is busy or a daily game is on, you wait in a **queue** and I tell you the time. "
+                "**Daily games always go first.**\n"
+                f"• Fair play: at least **{HOST_COOLDOWN_MIN} minutes** between hosted games, **{HOST_MAX_PER_DAY} hosted games a day** for the whole server, "
+                "**one booking per person**. Cancel before it starts and you get your token back.\n\n"
+                "**Pick the game you want to host:**")
+            for i, (kind, (emoji, name, _)) in enumerate(GAMBLIN_GAMES.items()):
+                self._add(name, self._pick(kind), i // 4, discord.ButtonStyle.success if kind == self.kind else discord.ButtonStyle.secondary, emoji=emoji)
+            self._add("Next", self._to_when, 2, discord.ButtonStyle.primary, emoji="▶️", disabled=self.kind is None)
+            self._add("Cancel", self._cancel, 2, discord.ButtonStyle.danger, emoji="✖️")
+            return e
+        emoji, name, _ = GAMBLIN_GAMES[self.kind]
+        want = 0 if self.mode == "now" else self.when
+        slot, notes, err = _host_plan(want)
+        e.title = f"{HOST_TOKEN_EMOJI} Host your own game — window 2 of 2: when?"
+        lines = [f"🎮 Game: **{emoji} {name}**",
+                 f"💰 Cost: **1 {HOST_TOKEN_NAME}** (you have {free} free + {paid} bought)",
+                 "",
+                 "• ▶️ **Start as soon as possible** — right away if the table is free, otherwise as soon as it is.",
+                 "• 📅 **Pick a date & time** — type when you want it (24-hour clock).",
+                 ""]
+        if err:
+            lines.append(f"❌ **{err}**")
+        else:
+            pos = _host_position(slot, int(time.time()))
+            lines.append(f"🕒 **Planned start: {'right away' if slot <= time.time() + 30 else f'<t:{slot}:f> (<t:{slot}:R>)'}** · queue position **#{pos}**")
+            lines += notes
+        if free + paid <= 0:
+            lines.append(f"\n❌ You have no {HOST_TOKEN_NAME}. Claim a weekly quest or buy one in `/shop` → Misc.")
+        lines.append(f"\n🎁 You earn {pamt(HOST_REWARD_PER_PLAYER)} per other player (max {pamt(HOST_REWARD_MAX)}) · not counted as today's game · daily games go first.")
+        e.description = "\n".join(lines)
+        self._add("Start as soon as possible", self._set_mode("now"), 0, discord.ButtonStyle.success if self.mode == "now" else discord.ButtonStyle.secondary, emoji="▶️")
+        self._add("Pick a date & time", self._time_modal, 0, discord.ButtonStyle.success if self.mode == "custom" else discord.ButtonStyle.secondary, emoji="📅")
+        self._add("Back", self._to_game, 1, emoji="◀️")
+        self._add("Confirm", self._confirm, 1, discord.ButtonStyle.success, emoji="✅", disabled=bool(err) or free + paid <= 0)
+        self._add("Cancel", self._cancel, 1, discord.ButtonStyle.danger, emoji="✖️")
+        return e
+
+    async def _to_when(self, interaction: discord.Interaction) -> None:
+        self.step = "when"
+        await self._show(interaction)
+
+    async def _to_game(self, interaction: discord.Interaction) -> None:
+        self.step = "game"
+        await self._show(interaction)
+
+    def _set_mode(self, mode: str):
+        async def cb(interaction: discord.Interaction) -> None:
+            self.mode = mode
+            await self._show(interaction)
+        return cb
+
+    async def _time_modal(self, interaction: discord.Interaction) -> None:
+        await interaction.response.send_modal(_HostTimeModal(self))
+
+    async def _confirm(self, interaction: discord.Interaction) -> None:
+        if self.done:
+            return
+        self.done = True
+        self.stop()
+        await interaction.response.edit_message(content="⏳ One moment…", embed=None, view=None)
+        ok, text = await _host_book(self.owner_id, self.kind, 0 if self.mode == "now" else self.when)
+        await interaction.edit_original_response(content=text)
+
+
+class HostBookingView(discord.ui.View):
+    """/host when you already have a booking: see it, or cancel it for your token back."""
+
+    def __init__(self, owner_id: int, hid: str) -> None:
+        super().__init__(timeout=300)
+        self.owner_id, self.hid = owner_id, hid
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        return interaction.user.id == self.owner_id
+
+    @discord.ui.button(label="Cancel my booking (get my token back)", emoji="🗑️", style=discord.ButtonStyle.danger)
+    async def cancel_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        entry = EXTRAS.hosts.get(self.hid)
+        self.stop()
+        if entry is None or entry["by"] != self.owner_id:
+            await interaction.response.edit_message(content="That booking has already started or is gone.", embed=None, view=None)
+            return
+        await _host_cancel_entry(entry, "you cancelled it")
+        await interaction.response.edit_message(content=f"🗑️ Cancelled. Your {HOST_TOKEN_NAME} was given back. Use `/host` to book another game.", embed=None, view=None)
+
+    @discord.ui.button(label="Close", style=discord.ButtonStyle.secondary)
+    async def close_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        self.stop()
+        await interaction.response.edit_message(content="👍", embed=None, view=None)
+
+
+def _host_booking_embed(entry: dict) -> discord.Embed:
+    emoji, name, _ = GAMBLIN_GAMES[entry["kind"]]
+    pos = _host_position(entry["ts"], entry["at"], exclude=entry["id"])
+    free, paid = EXTRAS.tok_counts(entry["by"])
+    return discord.Embed(title=f"{HOST_TOKEN_EMOJI} Your hosted game", color=discord.Color.gold(), description=(
+        f"🎮 **{emoji} {name}**\n🕒 Planned for <t:{entry['ts']}:f> (<t:{entry['ts']}:R>) · queue position **#{pos}**\n"
+        f"You have {free} free + {paid} bought {HOST_TOKEN_NAME_PLURAL} left.\n\n"
+        "You can only have one booking at a time. Cancel it below if you want to change the game or the time."))
+
+
+@bot.tree.command(name="host", description=f"Spend a {HOST_TOKEN_NAME} to host your own Gamblin game, now or at a time you choose."[:100])
+async def host_slash(interaction: discord.Interaction):
+    if interaction.guild is not None and not is_allowed_guild(interaction.guild.id):
+        await interaction.response.send_message("This bot is not configured for this server.", ephemeral=True)
+        return
+    if not (POINTS.ready and EXTRAS.ready):
+        await interaction.response.send_message(_POINTS_UNAVAILABLE, ephemeral=True)
+        return
+    uid = interaction.user.id
+    blocked = frozen_block(uid)
+    if blocked:
+        await interaction.response.send_message(blocked, ephemeral=True)
+        return
+    existing = next((h for h in EXTRAS.hosts.values() if h["by"] == uid), None)
+    if existing is not None:
+        await interaction.response.send_message(embed=_host_booking_embed(existing), view=HostBookingView(uid, existing["id"]), ephemeral=True)
+        return
+    wiz = HostWizard(uid)
+    await interaction.response.send_message(embed=wiz.current_embed(), view=wiz, ephemeral=True)
+
+
+# ---- /shop -> Misc: the token is sold here (it is not a cosmetic, so it has its own small screen) -----------------------------
+def _shop_misc_embed(uid: int) -> discord.Embed:
+    free, paid = EXTRAS.tok_counts(uid)
+    e = discord.Embed(title="🧰 Misc", color=discord.Color.gold(),
+                      description=f"Useful extras. Your balance: **{pfmt(POINTS.points(uid))}**")
+    e.add_field(name=f"{HOST_TOKEN_EMOJI} {HOST_TOKEN_NAME} — {pamt(HOST_TOKEN_PRICE)}", inline=False, value=(
+        "Lets you host your own Gamblin game with `/host`: you pick the game and when it starts, and you earn "
+        f"{pamt(HOST_REWARD_PER_PLAYER)} for every other player who joins.\n"
+        f"You get **{HOST_TOKEN_FREE} free every week** (it expires on Sunday night) and **+1** for claiming a weekly quest. **Bought ones never expire.**\n"
+        f"You have: **{free}** free this week + **{paid}** bought."))
+    e.set_footer(text="Misc items are not cosmetics. They are used up when you use them.")
+    return e
+
+
+async def _misc_buy(uid: int) -> str:
+    if not (POINTS.ready and EXTRAS.ready):
+        return _POINTS_UNAVAILABLE
+    blocked = frozen_block(uid) or gamblin_block_text("`/shop`")
+    if blocked:
+        return blocked
+    price = HOST_TOKEN_PRICE
+    if POINTS.points(uid) < price:
+        return f"🧰 A {HOST_TOKEN_NAME} costs {pfmt(price)} and you have {pfmt(POINTS.points(uid))}. Keep grinding! 💪"
+    POINTS.add_balance(uid, -price)                                  # no await between the check above and this line
+    try:
+        await EXTRAS.tok_add_paid(uid)
+    except StoreError:
+        POINTS.add_balance(uid, price)
+        return "I couldn't save that just now. Nothing was taken. Try again in a moment."
+    EXTRAS.econ_add("out", "shop", price)
+    EXTRAS.quest_progress(uid, "spend", price)
+    await log_event(f"🛍️ `/shop` <@{uid}> bought a {HOST_TOKEN_NAME} for {price:,}")
+    free, paid = EXTRAS.tok_counts(uid)
+    return f"🎉 You bought **1 {HOST_TOKEN_NAME}** for {pfmt(price)}! You now have {free} free + {paid} bought. Use `/host` to host a game."
+
+
+class ShopMiscView(discord.ui.View):
+    def __init__(self, owner_id: int) -> None:
+        super().__init__(timeout=300)
+        self.owner_id = owner_id
+        self.buy_btn.label = f"Buy 1 · {pamt(HOST_TOKEN_PRICE)}"[:80]
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.owner_id:
+            await interaction.response.send_message("Open your own with `/shop` 🐾", ephemeral=True)
+            return False
+        return True
+
+    @discord.ui.button(label="Buy", emoji="🛒", style=discord.ButtonStyle.success)
+    async def buy_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        uid = self.owner_id
+        if POINTS.points(uid) < HOST_TOKEN_PRICE:
+            await interaction.response.send_message(f"🧰 A {HOST_TOKEN_NAME} costs {pfmt(HOST_TOKEN_PRICE)} and you have {pfmt(POINTS.points(uid))}. Keep grinding! 💪", ephemeral=True)
+            return
+        await interaction.response.edit_message(
+            content=f"🛍️ Buy **1 {HOST_TOKEN_NAME}** for **{pfmt(HOST_TOKEN_PRICE)}**? You have {pfmt(POINTS.points(uid))}. It is used up when you host a game.",
+            embed=None, view=ShopMiscConfirmView(uid))
+
+    @discord.ui.button(label="Back", emoji="↩️", style=discord.ButtonStyle.secondary)
+    async def back_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.edit_message(content=None, embed=_shop_home_embed(self.owner_id), view=ShopHomeView(self.owner_id))
+
+
+class ShopMiscConfirmView(discord.ui.View):
+    def __init__(self, owner_id: int) -> None:
+        super().__init__(timeout=60)
+        self.owner_id, self.used = owner_id, False
+        self.confirm_btn.label = f"Buy ({pamt(HOST_TOKEN_PRICE)})"[:80]
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.owner_id:
+            await interaction.response.send_message("Open your own with `/shop` 🐾", ephemeral=True)
+            return False
+        return True
+
+    @discord.ui.button(label="Buy", emoji="🛒", style=discord.ButtonStyle.success)
+    async def confirm_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if self.used:
+            await interaction.response.send_message("Already handled!", ephemeral=True)
+            return
+        self.used = True
+        self.stop()
+        text = await _misc_buy(self.owner_id)
+        await interaction.response.edit_message(content=text, embed=_shop_misc_embed(self.owner_id), view=ShopMiscView(self.owner_id))
+
+    @discord.ui.button(label="Cancel", style=discord.ButtonStyle.secondary)
+    async def cancel_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        self.used = True
+        self.stop()
+        await interaction.response.edit_message(content="Cancelled — nothing bought. 🐾", embed=_shop_misc_embed(self.owner_id), view=ShopMiscView(self.owner_id))
 
 
 # ---------------------------------------------------------------------------

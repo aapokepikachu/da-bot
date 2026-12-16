@@ -1393,3 +1393,32 @@ The setup lives in memory only: it expires after 15 minutes without a click, and
 **Data:** Redis hash `milo:surprise` (`g:<user id>` = allowed givers, `event` = the one waiting/running surprise, deleted when it ends). It is saved at every step, survives a restart (`_sg_resume`), and is part of `?backup` / `?restore` (givers are added, a running event is restored only if none is running).
 
 **Not verified on real Discord:** the look of the setup screens and the typing windows, the user-select voting menu, DM delivery, and real timing of spread-out gifts. Smoke test: grant yourself, run the setup with "All at once", amount 5, no game, to one test account; then try "Yes" with 1 h and "10 min" delivery.
+
+
+## 34. Golden Paw (game token), `/host`, shop Misc, Christmas items
+
+**The token.** Its name and emoji come from `HOST_TOKEN_NAME` ("Golden Paw"), `HOST_TOKEN_NAME_PLURAL` (optional, otherwise "s" is added) and `HOST_TOKEN_EMOJI` (default 🐾; a custom emoji ID or `<:name:id>` also works). Change them any time. Everything in the bot is written from these.
+
+**How people get it**
+- **1 free every week** (ISO week, Monday-Sunday). It expires on Sunday night; free tokens do not pile up.
+- **+1 more** the first time they claim `HOST_TOKEN_QUEST_NEED` (default 1) weekly quest(s) in `/quest` that week. So 2 free in a week for now.
+- **Buy it in `/shop` -> Misc** for `HOST_TOKEN_PRICE` (default 1,000,000 points). Bought tokens never expire. The price goes into the economy ledger as a "shop" spend, and counts for "spend" quests.
+- Spending takes a free token first (it expires), then a bought one.
+
+**`/host`** (two windows, everything is buttons, only the player sees it)
+1. Pick a game (the first window explains every rule).
+2. "Start as soon as possible" or "Pick a date & time" (a window to type the date and time, up to 7 days ahead). The screen shows the real start time, the queue position and warnings, then **Confirm**.
+
+Rules shown to the player: costs 1 token; the host earns `HOST_REWARD_PER_PLAYER` (25) points for every OTHER player who joined and played, up to `HOST_REWARD_MAX` (250), paid by Milo (balance only, "host" in the ledger); it does **not** count as "today's game" for the "Play today's <game>" quests (it still counts for "play any Gamblin game" and the weekly Gamblin quests); one game at a time; daily games always go first.
+
+**Guards**
+- One game runs at a time (the same slot as the daily games). `_host_plan` never overlaps the daily games, manager-scheduled games (`?gamblin schedule`) or other hosted games (each takes a 20-minute slot): if one is in the way, the start moves to right after it and the player is told which game is on and when.
+- `_host_loop` (every 20 s) starts the next hosted game only when no game is running, no daily/scheduled game is due within 20 minutes, and the cooldown is over. A daily or scheduled game that is due always wins.
+- `HOST_COOLDOWN_MIN` (30) minutes between two hosted games, `HOST_MAX_PER_DAY` (3) hosted games a day for the whole server, one booking per person, at most 5 bookings in the queue.
+- A booking that cannot start for an hour is cancelled and the token refunded; a game that fails to start 5 times is refunded too. Cancelling yourself (`/host` shows your booking) refunds your token (a free token of an earlier week becomes a bought one).
+- A game far in the future is announced in the Gamblin channel (no ping); when it starts Milo says who hosts it.
+- Data: Redis hash `milo:host` (`t:<user id>` tokens, `q:<id>` bookings, `meta` = last start and games per day). Saved at every change, survives restarts, part of `?backup`/`?restore` (bought tokens never go down on restore, spent free tokens stay spent).
+
+**Settings (all optional):** `HOST_TOKEN_NAME`, `HOST_TOKEN_NAME_PLURAL`, `HOST_TOKEN_EMOJI`, `HOST_TOKEN_PRICE`, `HOST_TOKEN_QUEST_NEED`, `HOST_COOLDOWN_MIN`, `HOST_MAX_PER_DAY`, `HOST_REWARD_PER_PLAYER`, `HOST_REWARD_MAX`.
+
+**Christmas items** (not sold until a manager lists them, like `slots_christmas` and `daily_christmas`): `quick_christmas` Wrapping Paper (/slots spin all), `win_christmas` Santa's Sleigh (Gamblin win card), `jp777_christmas` Ho Ho 777 (777 announcement), `card_christmas` Winter Wonderland (Inspect Card). Sell them with `?limitedshop` and/or hand them out with `?addredeem`. Not verified on real Discord: how the new cards look.
