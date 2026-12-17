@@ -1422,3 +1422,11 @@ Rules shown to the player: costs 1 token; the host earns `HOST_REWARD_PER_PLAYER
 **Settings (all optional):** `HOST_TOKEN_NAME`, `HOST_TOKEN_NAME_PLURAL`, `HOST_TOKEN_EMOJI`, `HOST_TOKEN_PRICE`, `HOST_TOKEN_QUEST_NEED`, `HOST_COOLDOWN_MIN`, `HOST_MAX_PER_DAY`, `HOST_REWARD_PER_PLAYER`, `HOST_REWARD_MAX`.
 
 **Christmas items** (not sold until a manager lists them, like `slots_christmas` and `daily_christmas`): `quick_christmas` Wrapping Paper (/slots spin all), `win_christmas` Santa's Sleigh (Gamblin win card), `jp777_christmas` Ho Ho 777 (777 announcement), `card_christmas` Winter Wonderland (Inspect Card). Sell them with `?limitedshop` and/or hand them out with `?addredeem`. Not verified on real Discord: how the new cards look.
+
+**Added in v7.7**
+- **Host bonus wording.** The message after a hosted game now says *"3 joined in all, 1 other player placed a bet"*. Only OTHER players whose bet was settled count (someone who only pressed "participate" does not). With no such player Milo says so instead of staying silent.
+- **`/queue`** (and a **See the queue** button in `/host`) shows what is running, what is coming (daily games, manager-scheduled games, hosted games, in time order) and the **top host this week**.
+- **Games hosted** counter: counted when a hosted game starts (all time + this ISO week), shown as a part of the `/inspect` card ("Games hosted", with 👑 for this week's top host; `/customize` can hide it). Stored in the token record `h` / `hw`.
+- **`/points`** shows your Golden Paws (free + bought) on your own view only.
+- **`/quest`** footer tells whether this week's bonus token was already claimed.
+- **`/nleaderboard`**: the biggest total Gamblin losses (the most negative total profit first, only players in the red, top 10 + your place). `/gamblinstats` hall of fame got a "Biggest total loss" line, `/leaderboard` links to `/nleaderboard`. It uses the lifetime Gamblin profit that `/gamblinstats` shows.

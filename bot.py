@@ -145,7 +145,7 @@ CAT_API_KEY = os.getenv("CAT_API_KEY", "").strip()
 GROQ_API_KEY = os.getenv("GROQ_API_KEY", "").strip()
 # When this process started, for the uptime line in /ping.
 START_TIME = time.time()
-BOT_VERSION = "v7.6"                                 # shown by ?status; bump it when you deliver a new zip
+BOT_VERSION = "v7.7"                                 # shown by ?status; bump it when you deliver a new zip
 
 # Optional: channels where /ask is allowed, as comma-separated channel IDs
 # (e.g. ASK_CHANNEL_IDS=111111111111111111,222222222222222222). Lets you keep
@@ -4263,6 +4263,9 @@ async def points_slash(interaction: discord.Interaction, user: discord.Member | 
     embed.add_field(name="🏆 Total earned", value=f"{earned:,}" + (f" · {season_earned:,} this season" if season_earned != earned else ""))
     embed.add_field(name="📊 Leaderboard", value=board_text, inline=False)
     if target.id == interaction.user.id:
+        free_tok, paid_tok = EXTRAS.tok_counts(uid)
+        embed.add_field(name=f"{HOST_TOKEN_EMOJI} {HOST_TOKEN_NAME_PLURAL}", inline=False,
+                        value=f"**{free_tok}** free this week + **{paid_tok}** bought · host your own game with `/host`")
         day, secs = _day_info()
         free_used, bonus_used = POINTS.used(uid, day)
         embed.add_field(
@@ -4353,7 +4356,7 @@ async def leaderboard_slash(interaction: discord.Interaction, season: str | None
     else:
         rich_text = f"Nobody's holding any {PTS_NAME} right now."
     embed.add_field(name="💰 Richest right now (current balance)", value=rich_text, inline=False)
-    embed.set_footer(text=footer + " · Balance board has no minimum")
+    embed.set_footer(text=footer + " · Balance board has no minimum · /nleaderboard shows the biggest Gamblin losses")
     await interaction.response.send_message(embed=embed)
 
 
@@ -8268,16 +8271,47 @@ async def gamblinstats_slash(interaction: discord.Interaction, user: discord.Mem
             return "—"
         return f"<@{best[0]}> · **{best[1][field]:,}**" if field != "bw" and field != "bs" else f"<@{best[0]}> · **+{best[1][field]:,}**"
 
+    def loser() -> str:
+        worst = min(POINTS.stats.items(), key=lambda kv: kv[1].get("net", 0), default=None)
+        return "—" if worst is None or worst[1].get("net", 0) >= 0 else f"<@{worst[0]}> · **{worst[1]['net']:,}**"
+
     embed.add_field(
         name="🏛️ Hall of fame",
         value=(
             f"🏅 Biggest single win: {holder('bw')}\n"
             f"💎 Best single game: {holder('bs')}\n"
             f"🎲 Most games played: {holder('s')}\n"
-            f"📈 Highest total profit: {holder('net')}"
+            f"📈 Highest total profit: {holder('net')}\n"
+            f"📉 Biggest total loss: {loser()}"
         ),
         inline=False,
     )
+    await interaction.response.send_message(embed=embed, allowed_mentions=discord.AllowedMentions.none())
+
+
+@bot.tree.command(name="nleaderboard", description="The biggest total losses in Gamblin games (the most negative profit is first).")
+async def nleaderboard_slash(interaction: discord.Interaction):
+    if interaction.guild is not None and not is_allowed_guild(interaction.guild.id):
+        await interaction.response.send_message("This bot is not configured for this server.", ephemeral=True)
+        return
+    if not POINTS.ready:
+        await interaction.response.send_message(_POINTS_UNAVAILABLE, ephemeral=True)
+        return
+    red = sorted(((uid, st["net"]) for uid, st in POINTS.stats.items() if st.get("net", 0) < 0), key=lambda kv: (kv[1], kv[0]))     # most negative first
+    medals = ["🥀", "💸", "📉"]
+    embed = discord.Embed(title="📉 Gamblin losses leaderboard", color=discord.Color.dark_red(),
+                          description="Total profit from all Gamblin games. The **more negative**, the higher you are. Only players who are in the red are listed.")
+    if red:
+        rows = [f"{medals[i] if i < 3 else f'`#{i + 1}`'} {_named(uid)} — **{net:,}**" for i, (uid, net) in enumerate(red[:10])]
+        embed.add_field(name="Top 10", value="\n".join(rows), inline=False)
+    else:
+        embed.add_field(name="Top 10", value="Nobody is in the red. Everybody is winning! 🎉", inline=False)
+    mine = POINTS.stats.get(interaction.user.id)
+    if mine and mine.get("net", 0) < 0:
+        pos = next(i for i, (uid, _) in enumerate(red) if uid == interaction.user.id) + 1
+        embed.set_footer(text=f"You are #{pos} with {mine['net']:,} · /gamblinstats shows your full record")
+    else:
+        embed.set_footer(text="You are not in the red · /gamblinstats shows your full record")
     await interaction.response.send_message(embed=embed, allowed_mentions=discord.AllowedMentions.none())
 
 
@@ -8330,7 +8364,8 @@ def _clean_drop(raw) -> dict | None:
 def _clean_hp_tok(raw) -> dict | None:
     try:
         d = json.loads(raw) if isinstance(raw, str) else raw
-        return {"w": str(d["w"])[:10], "f": max(0, min(99, int(d.get("f") or 0))), "q": 1 if d.get("q") else 0, "p": max(0, min(9999, int(d.get("p") or 0)))}
+        return {"w": str(d["w"])[:10], "f": max(0, min(99, int(d.get("f") or 0))), "q": 1 if d.get("q") else 0, "p": max(0, min(9999, int(d.get("p") or 0))),
+                "h": max(0, min(99999, int(d.get("h") or 0))), "hw": max(0, min(999, int(d.get("hw") or 0)))}
     except (KeyError, TypeError, ValueError, AttributeError):
         return None
 
@@ -10199,8 +10234,10 @@ class ExtraData:
                 mine = self.tokens.get(uid)
                 if mine is None:
                     self.tokens[uid] = rec
-                elif rec["p"] > mine["p"]:
-                    mine["p"] = rec["p"]
+                elif rec["p"] > mine["p"] or rec.get("h", 0) > mine.get("h", 0):
+                    mine["p"], mine["h"] = max(mine["p"], rec["p"]), max(mine.get("h", 0), rec.get("h", 0))
+                    if rec["w"] == mine["w"]:
+                        mine["hw"] = max(mine.get("hw", 0), rec.get("hw", 0))
                 else:
                     continue
                 cmds.append(["HSET", EXTRA_KEY_HOST, f"t:{uid}", json.dumps(self.tokens[uid], separators=(",", ":"))])
@@ -10297,7 +10334,7 @@ class ExtraData:
         wk = _week_id(_day_info()[0])
         r = self.tokens.get(uid)
         if r is None or r["w"] != wk:
-            r = {"w": wk, "f": HOST_TOKEN_FREE, "q": 0, "p": r["p"] if r else 0}
+            r = {"w": wk, "f": HOST_TOKEN_FREE, "q": 0, "p": r["p"] if r else 0, "h": r["h"] if r else 0, "hw": 0}     # a new week: free token back, hosted-this-week back to 0
             self.tokens[uid] = r
         return r
 
@@ -10354,6 +10391,26 @@ class ExtraData:
                 logger.warning("Couldn't save the weekly game token: %s", err)
                 return False
             return True
+
+    async def host_count(self, uid: int) -> None:
+        """A player's hosted game started: count it (all time and this week)."""
+        async with self._hp_lock:
+            r = self._tok_edit(uid)
+            r["h"] += 1
+            r["hw"] += 1
+            err = await self._tok_save(uid)
+            if err:
+                logger.warning("Couldn't save a hosted-games counter: %s", err)
+
+    def hosted_total(self, uid: int) -> int:
+        r = self.tokens.get(uid)
+        return r["h"] if r else 0
+
+    def top_host_week(self) -> tuple[int, int] | None:
+        """(user id, games) of whoever hosted the most games this ISO week, None if nobody did. Ties: the lowest user id."""
+        wk = _week_id(_day_info()[0])
+        best = [(-r["hw"], uid) for uid, r in self.tokens.items() if r["w"] == wk and r["hw"] > 0]
+        return (min(best)[1], -min(best)[0]) if best else None
 
     async def host_put(self, entry: dict) -> str | None:
         err = await self._hp_cmd("HSET", EXTRA_KEY_HOST, f"q:{entry['id']}", json.dumps(entry, separators=(",", ":")))
@@ -11579,6 +11636,9 @@ def _quest_embed(uid: int) -> discord.Embed:
         chunks.append(cur)
         for i, chunk in enumerate(chunks):
             e.add_field(name=titles[scope] if i == 0 else "\u200b", value=chunk[:1020], inline=False)
+    got = EXTRAS.tokens.get(uid, {})
+    got = got.get("q") and got.get("w") == _week_id(_day_info()[0])
+    e.set_footer(text=f"{HOST_TOKEN_NAME}: " + ("this week's bonus is already yours ✅" if got else f"claim {HOST_TOKEN_QUEST_NEED} weekly quest{'s' if HOST_TOKEN_QUEST_NEED != 1 else ''} for +1 this week") + " · /host")
     return e
 
 
@@ -12081,7 +12141,7 @@ PROFILE_COLORS: dict[str, tuple[str, str, tuple[int, int, int]]] = {
 # What /customize can show or hide on the card: key -> (label, emoji)
 PROFILE_SECTIONS: dict[str, tuple[str, str]] = {
     "balance": ("Balance", "💰"), "rank": ("Rank", "🏆"), "earned": ("Lifetime earned", "📈"), "streak": ("Daily streak", "🔥"),
-    "gamblin": ("Gamblin", "🎲"), "fav": ("Favourite game", "⭐"), "equipped": ("Equipped designs", "🎨"), "joined": ("Server join date", "📅"),
+    "gamblin": ("Gamblin", "🎲"), "fav": ("Favourite game", "⭐"), "hosted": ("Games hosted", "🐾"), "equipped": ("Equipped designs", "🎨"), "joined": ("Server join date", "📅"),
 }
 PROFILE_AVATARS = {"small": "Small (top right)", "large": "Large (bottom)", "none": "Hidden"}
 PROFILE_DIVIDERS: dict[str, tuple[str, str]] = {            # key -> (label, the line drawn under the name); "default" = the card design's own line
@@ -12200,6 +12260,10 @@ def _inspect_sections(uid: int, seasons: list[str] | None = None) -> dict[str, t
     fav = _favourite_game(uid)
     if fav:
         out["fav"] = ("Favourite game", fav.split("\n"))
+    hosted = EXTRAS.hosted_total(uid)
+    if hosted:
+        top = EXTRAS.top_host_week()
+        out["hosted"] = ("Games hosted", [f"{hosted:,}"] + (["👑 Top host this week"] if top and top[0] == uid else []))
     eq = []
     for cat in ("daily", "slots", "quick", "win", "jackpot"):
         item = style_of(uid, cat)
@@ -13751,6 +13815,7 @@ async def _run_due_hosts() -> None:
         else:
             await EXTRAS.host_put(entry)                              # try again on the next tick
         return
+    await EXTRAS.host_count(entry["by"])
     EXTRAS.host_meta["last"] = int(now)
     day = _games_day(int(now))
     EXTRAS.host_meta["days"][day] = EXTRAS.host_meta["days"].get(day, 0) + 1
@@ -13786,18 +13851,63 @@ async def _after_host_game(session) -> None:
     host = getattr(session, "hosted_by", 0)
     if not host or getattr(session, "aborted", False):
         return
-    n = sum(1 for p in session.players.values() if p.played and p.uid != host)
+    n = sum(1 for p in session.players.values() if p.played and p.uid != host)         # OTHER players who placed a bet that was settled
+    joined = len(session.players)                                                       # everybody who pressed "participate" (the host too, if they did)
     reward = min(HOST_REWARD_MAX, HOST_REWARD_PER_PLAYER * n)
     if reward <= 0:
+        try:
+            await session.channel.send(f"{HOST_TOKEN_EMOJI} Host reward: none this time — {joined} joined in all, but nobody else placed a bet.",
+                                       allowed_mentions=discord.AllowedMentions.none())
+        except discord.HTTPException:
+            pass
         return
     POINTS.add_balance(host, reward)                                 # like quest rewards: balance only, not "earned"
     EXTRAS.econ_add("in", "host", reward)
     await log_event(f"🐾 Host reward: <@{host}> earned {pamt(reward)} for {n} other player{'s' if n != 1 else ''}.")
     try:
-        await session.channel.send(f"{HOST_TOKEN_EMOJI} Host reward: <@{host}> earns **{pfmt(reward)}** — {n} other player{'s' if n != 1 else ''} joined!",
-                                   allowed_mentions=discord.AllowedMentions.none())
+        await session.channel.send(f"{HOST_TOKEN_EMOJI} Host reward: <@{host}> earns **{pfmt(reward)}** — {joined} joined in all, "
+                                   f"{n} other player{'s' if n != 1 else ''} placed a bet.", allowed_mentions=discord.AllowedMentions.none())
     except discord.HTTPException:
         pass
+
+
+def _host_queue_embed() -> discord.Embed:
+    """What is on the table now and what is coming: running game, daily games, scheduled games and hosted games, in time order."""
+    e = discord.Embed(title="📋 Game queue", color=discord.Color.gold())
+    if GAMBLIN is not None:
+        who = f" · hosted by <@{GAMBLIN.hosted_by}>" if GAMBLIN.hosted_by else ""
+        e.add_field(name="▶️ Running now", value=f"{GAMBLIN.EMOJI} **{GAMBLIN.NAME}**{who}", inline=False)
+    else:
+        e.add_field(name="▶️ Running now", value="Nothing. The table is free!", inline=False)
+    rows: list[tuple[int, str]] = []
+    for g in EXTRAS.daily.get("games", []):
+        if g.get("kind") in GAMBLIN_GAMES and g.get("status") == "pending":
+            emoji, name, _ = GAMBLIN_GAMES[g["kind"]]
+            rows.append((int(g["ts"]), f"<t:{int(g['ts'])}:t> · {emoji} {name} · daily game"))
+    for x in POINTS.schedule:
+        if x.get("kind") in GAMBLIN_GAMES:
+            emoji, name, _ = GAMBLIN_GAMES[x["kind"]]
+            rows.append((int(x["ts"]), f"<t:{int(x['ts'])}:t> · {emoji} {name} · scheduled by a manager"))
+    for h in sorted(EXTRAS.hosts.values(), key=lambda h: (h["ts"], h["at"])):
+        emoji, name, _ = GAMBLIN_GAMES[h["kind"]]
+        rows.append((h["ts"], f"<t:{h['ts']}:t> · {emoji} {name} · {HOST_TOKEN_EMOJI} hosted by <@{h['by']}>"))
+    rows.sort()
+    e.add_field(name="🕒 Coming up", value="\n".join(t for _, t in rows[:12])[:1000] if rows else "Nothing is planned. Book a game with `/host`!", inline=False)
+    top = EXTRAS.top_host_week()
+    e.add_field(name="👑 Top host this week", value=f"<@{top[0]}> · {top[1]} game{'s' if top[1] != 1 else ''}" if top else "Nobody yet. Be the first!", inline=False)
+    e.set_footer(text=f"Daily games always go first · {HOST_MAX_PER_DAY} hosted games a day · /host to book yours")
+    return e
+
+
+@bot.tree.command(name="queue", description="See which games are coming up on the table, including hosted ones.")
+async def queue_slash(interaction: discord.Interaction):
+    if interaction.guild is not None and not is_allowed_guild(interaction.guild.id):
+        await interaction.response.send_message("This bot is not configured for this server.", ephemeral=True)
+        return
+    if not (POINTS.ready and EXTRAS.ready):
+        await interaction.response.send_message(_POINTS_UNAVAILABLE, ephemeral=True)
+        return
+    await interaction.response.send_message(embed=_host_queue_embed(), ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
 
 
 # ---- /host: two windows (pick a game, then when) ---------------------------------------------------------------------------
@@ -13888,6 +13998,7 @@ class HostWizard(discord.ui.View):
             for i, (kind, (emoji, name, _)) in enumerate(GAMBLIN_GAMES.items()):
                 self._add(name, self._pick(kind), i // 4, discord.ButtonStyle.success if kind == self.kind else discord.ButtonStyle.secondary, emoji=emoji)
             self._add("Next", self._to_when, 2, discord.ButtonStyle.primary, emoji="▶️", disabled=self.kind is None)
+            self._add("See the queue", self._queue, 2, emoji="📋")
             self._add("Cancel", self._cancel, 2, discord.ButtonStyle.danger, emoji="✖️")
             return e
         emoji, name, _ = GAMBLIN_GAMES[self.kind]
@@ -13916,6 +14027,9 @@ class HostWizard(discord.ui.View):
         self._add("Confirm", self._confirm, 1, discord.ButtonStyle.success, emoji="✅", disabled=bool(err) or free + paid <= 0)
         self._add("Cancel", self._cancel, 1, discord.ButtonStyle.danger, emoji="✖️")
         return e
+
+    async def _queue(self, interaction: discord.Interaction) -> None:
+        await interaction.response.send_message(embed=_host_queue_embed(), ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
 
     async def _to_when(self, interaction: discord.Interaction) -> None:
         self.step = "when"
@@ -13963,6 +14077,10 @@ class HostBookingView(discord.ui.View):
             return
         await _host_cancel_entry(entry, "you cancelled it")
         await interaction.response.edit_message(content=f"🗑️ Cancelled. Your {HOST_TOKEN_NAME} was given back. Use `/host` to book another game.", embed=None, view=None)
+
+    @discord.ui.button(label="See the queue", emoji="📋", style=discord.ButtonStyle.secondary)
+    async def queue_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.send_message(embed=_host_queue_embed(), ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
 
     @discord.ui.button(label="Close", style=discord.ButtonStyle.secondary)
     async def close_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
