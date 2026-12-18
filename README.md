@@ -1430,3 +1430,37 @@ Rules shown to the player: costs 1 token; the host earns `HOST_REWARD_PER_PLAYER
 - **`/points`** shows your Golden Paws (free + bought) on your own view only.
 - **`/quest`** footer tells whether this week's bonus token was already claimed.
 - **`/nleaderboard`**: the biggest total Gamblin losses (the most negative total profit first, only players in the red, top 10 + your place). `/gamblinstats` hall of fame got a "Biggest total loss" line, `/leaderboard` links to `/nleaderboard`. It uses the lifetime Gamblin profit that `/gamblinstats` shows.
+
+
+## 35. Private voice meetings (`/meet`, `/meetjoin`, `?meeting`)
+
+Someone schedules a **private voice meeting** with a password. Milo does not create channels: you already have a few private voice rooms (`MEETING_ROOM_IDS`, e.g. 3). Milo **locks** a room (`@everyone` cannot connect or speak) and, when the meeting starts, gives **only the right people** access with a **per-person permission** on that room (no roles). When it ends he removes those permissions and disconnects everyone who is still inside (managers are never disconnected). Because there are only as many rooms as IDs you list, **at most that many meetings can overlap**, with `5` minutes between two meetings in the same room.
+
+**Commands**
+
+| Command | Who | What |
+|---|---|---|
+| `/meet` | everyone | A panel: **Schedule a meeting**, and your own meetings (pick one -> **Cancel it / End it now**, **New password**). |
+| `/meetjoin` | everyone | A window for the meeting **code** and the **password**. The same window opens from the 🔑 button on the announcement. |
+| `?meeting list` | Manager | All scheduled/running meetings (code, host, time, room, people). Never shows passwords. |
+| `?meeting end <code\|all>` | Manager | Ends (or cancels) any meeting now. |
+| `?meeting join <code>` | Manager | Gives you access to that meeting's room right now. |
+| `?meeting setup` | Manager | Locks all rooms for `@everyone` and allows the manager role (run it once after setting `MEETING_ROOM_IDS`). |
+
+**The scheduling windows** (buttons only, Back and Cancel everywhere, nothing happens until **Confirm**): 1. title + length (30 min to 4 h), 2. start now or a date and time (shows if a room is free, or when the next one is), 3. who to invite (a name button each, 15 per page), 4. password (🎲 random, or your own 4-20 letters/numbers) and the people limit (5/10/15/25), 5. check everything.
+
+**What people see**
+- A public **announcement** in `MEETING_ANNOUNCE_CHANNEL_ID` (default: the midnight announcement channel): title, host, time, length, room, how many are invited, the **code**, and a 🔑 button. It turns green when live and grey when over. No password and no invited names are shown. No ping.
+- Invited people get a **DM with Accept / Decline** (they do not need the password). The host gets a DM for each answer. When it starts everyone with access gets a "it's live" DM with the room link. Someone who declined and later presses Accept while it is live gets in right away.
+- Other people enter with the **code + password**. Wrong password: 3 tries, then a 10-minute lock for that person and meeting. Managers need no password. The host can make a **new password** any time (people already in stay in).
+- The password is stored only as a **salted PBKDF2 hash** (never in plain text, never logged). It is shown to the host **once**, after Confirm. It is not case-sensitive.
+
+**Guards:** `MEETING_MAX_PER_USER` (2) meetings per person, `MEETING_MAX_MINUTES` (240), `MEETING_MAX_DAYS_AHEAD` (30), at most 25 people per meeting, one meeting per room at a time. Everything is logged to the manager log channel (names, times, room, who joined, never the password).
+
+**Needs on the server:** the bot needs **Manage Channels** (or Manage Permissions) on the meeting rooms and **Move Members** to disconnect people. If Discord refuses, the host and the log get a clear message.
+
+**Settings:** `MEETING_ROOM_IDS` (comma-separated voice channel IDs), `MEETING_ANNOUNCE_CHANNEL_ID`, `MEETING_MAX_PER_USER`, `MEETING_MAX_MINUTES`, `MEETING_MAX_DAYS_AHEAD`.
+
+**Data:** Redis hash `milo:meetings` (`m:<code>`). Saved at every change, survives restarts, part of `?backup` / `?restore` (only meetings that have not ended). A background task checks every 20 seconds, so start and end can be up to ~20 seconds late; after downtime it catches up (a meeting whose time fully passed is cleaned up without opening the room).
+
+**Not verified on real Discord:** the permission changes and disconnecting (the tests use fake channels), the look of the screens, and DM delivery. Test with one room first: set `MEETING_ROOM_IDS`, run `?meeting setup`, then schedule a 15-minute meeting for yourself and a friend.

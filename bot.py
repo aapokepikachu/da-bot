@@ -28,6 +28,7 @@ See .env.example for every environment variable this bot uses.
 import asyncio
 import difflib
 import hashlib
+import hmac
 import io
 import json
 import logging
@@ -145,7 +146,7 @@ CAT_API_KEY = os.getenv("CAT_API_KEY", "").strip()
 GROQ_API_KEY = os.getenv("GROQ_API_KEY", "").strip()
 # When this process started, for the uptime line in /ping.
 START_TIME = time.time()
-BOT_VERSION = "v7.7"                                 # shown by ?status; bump it when you deliver a new zip
+BOT_VERSION = "v7.8"                                 # shown by ?status; bump it when you deliver a new zip
 
 # Optional: channels where /ask is allowed, as comma-separated channel IDs
 # (e.g. ASK_CHANNEL_IDS=111111111111111111,222222222222222222). Lets you keep
@@ -551,6 +552,9 @@ class MiloClient(discord.Client):
         drops_task = asyncio.create_task(_drops_resume())              # carries on Present Drops that were running before a restart
         _background_tasks.add(drops_task)
         drops_task.add_done_callback(_background_tasks.discard)
+        meeting_task = asyncio.create_task(_meeting_loop())           # starts and ends private voice meetings (/meet)
+        _background_tasks.add(meeting_task)
+        meeting_task.add_done_callback(_background_tasks.discard)
         host_task = asyncio.create_task(_host_loop())                  # starts player-hosted games (/host) when the table is free
         _background_tasks.add(host_task)
         host_task.add_done_callback(_background_tasks.discard)
@@ -8361,6 +8365,25 @@ def _clean_drop(raw) -> dict | None:
         return None
 
 
+def _clean_meeting(raw) -> dict | None:
+    """A saved meeting, checked field by field (also used for backups). None when it can't be trusted."""
+    try:
+        d = json.loads(raw) if isinstance(raw, str) else raw
+        status = str(d["status"])
+        if status not in ("scheduled", "live"):
+            return None
+        ids = lambda key: [int(x) for x in (d.get(key) or []) if str(x).isdigit()][:60]
+        m = {"id": str(d["id"])[:12], "g": int(d["g"]), "by": int(d["by"]), "title": str(d.get("title") or "Meeting")[:60], "start": int(d["start"]), "end": int(d["end"]),
+             "room": int(d["room"]), "inv": ids("inv"), "acc": ids("acc"), "dec": ids("dec"), "joined": ids("joined"), "granted": ids("granted"),
+             "max": max(2, min(25, int(d.get("max") or 10))), "salt": str(d["salt"])[:40], "hash": str(d["hash"])[:128], "status": status,
+             "ch": int(d.get("ch") or 0), "msg": int(d.get("msg") or 0), "at": int(d.get("at") or 0)}
+        if m["end"] <= m["start"] or m["by"] < 1 or m["room"] < 1 or not m["id"]:
+            return None
+        return m
+    except (KeyError, TypeError, ValueError, AttributeError):
+        return None
+
+
 def _clean_hp_tok(raw) -> dict | None:
     try:
         d = json.loads(raw) if isinstance(raw, str) else raw
@@ -8464,6 +8487,8 @@ def _validate_extras(raw) -> dict:
         out["bonus_events"] = {str(i)[:20]: e for i, v in b.items() if (e := _clean_bonus_event(v))}
     if (b := block("drops", limit=50)) is not None:
         out["drops"] = {str(i)[:20]: d for i, v in b.items() if (d := _clean_drop(v))}
+    if (b := block("meetings", limit=40)) is not None:
+        out["meetings"] = {str(i): m for i, v in list(b.items())[:40] if (m := _clean_meeting(v))}
     if (b := block("host", limit=20)) is not None:
         toks = b.get("tokens") if isinstance(b.get("tokens"), dict) else {}
         queue = b.get("queue") if isinstance(b.get("queue"), dict) else {}
@@ -8520,7 +8545,7 @@ def _extras_summary(data: dict) -> str:
     ex = ex or {}
     bits = [f"{len(ex.get('codes', {}))} redeem codes", f"{len(ex.get('limited', {}))} limited-shop items", f"{len(ex.get('history', []))} past seasons" + (" + the current season" if ex.get("season") else ""),
             f"{len(set(ex.get('fav', {})) | set(ex.get('color', {})) | set(ex.get('opts', {})))} profiles", f"{len(ex.get('quests', {}))} quest records",
-            f"{len(ex.get('drops', {}))} drops, {len(ex.get('bonus_events', {}))} bonus events, {len((ex.get('surprise') or {}).get('givers', {}))} surprise givers, {len((ex.get('host') or {}).get('tokens', {}))} game-token records", f"{sum(len(u) for d in (lot or {}).get('tickets', {}).values() for u in d.values())} lottery tickets"]
+            f"{len(ex.get('drops', {}))} drops, {len(ex.get('bonus_events', {}))} bonus events, {len((ex.get('surprise') or {}).get('givers', {}))} surprise givers, {len((ex.get('host') or {}).get('tokens', {}))} game-token records, {len(ex.get('meetings', {}))} meetings", f"{sum(len(u) for d in (lot or {}).get('tickets', {}).values() for u in d.values())} lottery tickets"]
     return "• Also: " + ", ".join(bits) + ". These are **added or overwritten** (nothing newer is deleted); the season, its history, today's game schedule and slot packs are **replaced**; economy counters only go up.\n"
 
 
@@ -9724,6 +9749,7 @@ EXTRA_KEY_DROPS = "milo:drops"                 # HASH drop id -> JSON of a runni
 EXTRA_KEY_DROP_CLAIMED = "milo:drop:claimed:"  # SET <drop id>: user ids that already grabbed it (deleted when it ends)
 EXTRA_KEY_SURPRISE = "milo:surprise"          # HASH "g:<user id>" = JSON of a person allowed to use ?surprise, "event" = JSON of the ONE waiting/running surprise (deleted when it is over)
 EXTRA_KEY_HOST = "milo:host"                  # HASH "t:<user id>" = game token record, "q:<id>" = a booked hosted game, "meta" = last start + games per day
+EXTRA_KEY_MEETINGS = "milo:meetings"          # HASH "m:<code>" = JSON of a meeting that is scheduled or running (deleted when it is over)
 EXTRA_KEY_OPTS = "milo:profile:opts"          # HASH user id -> JSON {"bio","hide","av","hex","feat","div","emo","seasons"} (see _clean_profile_opts); absent = defaults
 
 # Permanent default codes. They live in code (so they can never be lost or expire) and
@@ -9807,6 +9833,8 @@ class ExtraData:
         self.hosts: dict[str, dict] = {}                 # booked player-hosted games that have not started yet: id -> {"id","by","kind","ts","at","src","wk","tries"}
         self.host_meta: dict = {"last": 0, "days": {}}   # when the last hosted game started, and how many started per day
         self._hp_lock = asyncio.Lock()
+        self.meetings: dict[str, dict] = {}              # scheduled / running private voice meetings (see "📅 MEETING"), by their short code
+        self._mt_lock = asyncio.Lock()
         self.sg_givers: dict[int, dict] = {}             # people a manager allowed to use ?surprise: user id -> {"by", "t"}
         self.surprise: dict | None = None                # the ONE surprise that is waiting (scheduled) or running (see _clean_surprise)
         self._sg_lock = asyncio.Lock()
@@ -9937,6 +9965,7 @@ class ExtraData:
         await self._load_bonus_events(store)
         await self._load_surprise(store)
         await self._load_host(store)
+        await self._load_meetings(store)
         await self._load_econ_and_quests(store)
         self.ready = True
 
@@ -10173,6 +10202,7 @@ class ExtraData:
             "packs": json.loads(json.dumps(self.packs)),
             "bonus_events": {i: dict(e) for i, e in self.bonus_events.items()},
             "drops": {i: dict(d, claimed=sorted(self.drop_claimed.get(i, ()))) for i, d in self.drops.items()},
+            "meetings": json.loads(json.dumps(self.meetings)),
             "host": {"tokens": {str(u): dict(r) for u, r in self.tokens.items()}, "queue": json.loads(json.dumps(self.hosts)), "meta": json.loads(json.dumps(self.host_meta))},
             "surprise": {"givers": {str(u): dict(v) for u, v in self.sg_givers.items()}, "event": json.loads(json.dumps(self.surprise)) if self.surprise else None},
             "quests": {str(u): json.loads(json.dumps(r)) for u, r in self.quests.items()},
@@ -10228,6 +10258,11 @@ class ExtraData:
                     self.drop_claimed.setdefault(drop_id, set()).update(claimed)
                     for i in range(0, len(claimed), 500):
                         cmds.append(["SADD", EXTRA_KEY_DROP_CLAIMED + drop_id, *[str(u) for u in sorted(claimed)[i:i + 500]]])
+            for mid, meeting in (data.get("meetings") or {}).items():                                    # a meeting is restored only if it is still going to happen
+                if mid not in self.meetings and meeting["end"] > now:
+                    self.meetings[mid] = meeting
+                    cmds.append(["HSET", EXTRA_KEY_MEETINGS, f"m:{mid}", json.dumps(meeting, separators=(",", ":"))])
+                    counts["meetings"] = counts.get("meetings", 0) + 1
             hp = data.get("host") or {}
             for uid_s, rec in (hp.get("tokens") or {}).items():                                       # tokens: a bought one is never lost; spent free ones stay spent
                 uid = int(uid_s)
@@ -10313,6 +10348,27 @@ class ExtraData:
             self.hosts.setdefault(hid, entry)
         if meta:
             self.host_meta = meta
+
+    async def _load_meetings(self, store) -> None:
+        for field_name, raw in _flat_pairs(await store._cmd("HGETALL", EXTRA_KEY_MEETINGS)):
+            field_name = str(field_name)
+            if field_name.startswith("m:"):
+                if (m := _clean_meeting(raw)) is not None:
+                    self.meetings.setdefault(m["id"], m)
+                else:
+                    logger.warning("Ignoring an unreadable meeting in the database")
+
+    async def mt_put(self, m: dict) -> str | None:
+        err = await self._hp_cmd("HSET", EXTRA_KEY_MEETINGS, f"m:{m['id']}", json.dumps(m, separators=(",", ":")))
+        if not err:
+            self.meetings[m["id"]] = m
+        return err
+
+    async def mt_drop(self, code: str) -> None:
+        self.meetings.pop(code, None)
+        err = await self._hp_cmd("HDEL", EXTRA_KEY_MEETINGS, f"m:{code}")
+        if err:
+            logger.warning("Couldn't delete a finished meeting from the database: %s", err)
 
     async def _hp_cmd(self, *args) -> str | None:
         if self.store is None:
@@ -12658,7 +12714,7 @@ _ONLY_TARGET_RE = re.compile(rf"^\?\w+\s+{_MGR_TARGET}\s*$", re.I)
 _MGR_WORDS = {"?give", "?set", "?undo", "?check", "?balances", "?resetspins", "?snapshot", "?mhelp", "?mmhelp",
               "?resetleaderboard", "?resetleaderbord", "?freeze", "?unfreeze", "?frozen", "?backup",
               "?restore", "?announce", "?resetpreview", "?giveitem", "?takeitem",
-              "?newplayertag", "?getplayertag", "?preview", "?presentdrop", "?bonus", "?economy", "?status", "?addredeem", "?removeredeem", "?redeems", "?customid", "?limitedshop"}
+              "?newplayertag", "?getplayertag", "?preview", "?presentdrop", "?meeting", "?bonus", "?economy", "?status", "?addredeem", "?removeredeem", "?redeems", "?customid", "?limitedshop"}
 # The ONLY text commands a member who has just MILO_ROLE_ID may use (plus "?gamblin schedule list", handled in
 # _handle_gamblin_command). Everything else needs MANAGER_ROLE_ID. This is checked in the handlers, not just hidden in help.
 _LIMITED_WORDS = {"?announce", "?snapshot", "?check", "?balances", "?mmhelp"}
@@ -13423,6 +13479,16 @@ async def _handle_manager_command(message: discord.Message, word: str) -> bool:
                     + (f", ends <t:{end}:R>." if end else f". It runs until you stop it: `?bonus stop {event_id}`."), keep=30)
         return
 
+    # ---- ?meeting list | end <code|all> | join <code> | setup ----
+    if word == "?meeting":
+        arg = text.split(None, 1)[1].strip() if len(text.split(None, 1)) > 1 else ""
+        if not (POINTS.ready and EXTRAS.ready):
+            await reply("❌ Points haven't loaded from the database yet — try again in a minute.")
+            return
+        out = await _mt_manager_command(arg, mgr, message.guild)
+        await message.channel.send(out[:1900], delete_after=90, allowed_mentions=discord.AllowedMentions.none())
+        return
+
     # ---- ?presentdrop <points> <minutes> [theme] [ping] [message] | end [id] | list ----
     if word == "?presentdrop":
         arg = text.split(None, 1)[1].strip() if len(text.split(None, 1)) > 1 else ""
@@ -13617,6 +13683,7 @@ async def _handle_manager_command(message: discord.Message, word: str) -> bool:
             "Permanent defaults: `MILO_GIFTS` (+50), `MILO_TAG` (Zealous tag)"))
         e.add_field(name="🎉 Events & reports", inline=False, value=(
             "`?presentdrop <points> <minutes> [theme] [ping] [message]` — a time-limited gift everybody can grab once (themes: christmas, newyear, birthday, halloween, valentine, easter, party, gift) · `?presentdrop list` · `?presentdrop end [id]`\n"
+            "`?meeting list` · `?meeting end <code|all>` · `?meeting join <code>` · `?meeting setup` — private voice meetings (`/meet`): see them, end any, join any, lock the rooms\n"
             "`?eventgive @name` — let someone give anonymous gifts with `?surprise` (they get told to use `?shelp`) · `?eventgive remove @name` · `?eventgive list` · `?surprise status` · `?surprise stop` — secret, DMs only, see `?shelp`\n"
             "`?bonus start \"Name\" daily +20 slots +5 lottery +200 [hours N|days N|until DATE]` — extra rewards for an event (daily reward, free slots spins, lottery pot) · `?bonus list` · `?bonus stop [id|all]`\n"
             "`?status` — is Milo healthy? (database, last save, unsaved changes, running events, uptime, version) \n"
@@ -14212,6 +14279,847 @@ class ShopMiscConfirmView(discord.ui.View):
 
 
 # ---------------------------------------------------------------------------
+# 📅 MEETING: a person schedules a private VOICE meeting, with a password. There are a few private voice rooms that already exist
+# (MEETING_ROOM_IDS, e.g. 3). Milo does not make channels: he locks a room (@everyone can't connect or speak) and, when the meeting
+# starts, gives ONLY the right people access (a per-person permission, no roles), then takes it away again when the meeting ends.
+#   /meet       schedule a meeting (buttons), see and manage your meetings
+#   /meetjoin   enter a meeting's code + password (also a 🔑 button on the announcement)
+#   Invited people get a DM with Accept / Decline. Other people can come in with the password.
+#   ?meeting list | end <code|all> | join <code> | setup     (managers: join or end any meeting at any time)
+# One meeting per room at a time (so at most as many meetings as rooms), a few minutes between meetings in a room.
+# ---------------------------------------------------------------------------
+MEETING_ROOM_IDS = [int(x) for x in re.findall(r"\d{15,20}", os.getenv("MEETING_ROOM_IDS", ""))]
+_raw_meeting_channel = os.getenv("MEETING_ANNOUNCE_CHANNEL_ID", "").strip()
+MEETING_ANNOUNCE_CHANNEL_ID = int(_raw_meeting_channel) if _raw_meeting_channel.isdigit() else RESET_ANNOUNCE_CHANNEL_ID      # where meetings are announced
+MEETING_MAX_PER_USER = _env_int("MEETING_MAX_PER_USER", 2)          # meetings one person may have scheduled or running
+MEETING_MAX_MINUTES = _env_int("MEETING_MAX_MINUTES", 240)
+MEETING_MAX_DAYS_AHEAD = _env_int("MEETING_MAX_DAYS_AHEAD", 30)
+MEETING_MIN_MINUTES = 15
+MEETING_BUFFER_SECONDS = 5 * 60                                      # gap between two meetings in the same room
+MEETING_MAX_PEOPLE = 25
+MEETING_PASS_TRIES = 3                                               # wrong passwords before a 10-minute lock
+MEETING_PASS_LOCK = 600
+MEETING_DM_GAP = 1.0                                                 # seconds between two invitation DMs
+MT_PREFIX = "mt:"
+_PW_ALPHABET = "abcdefghjkmnpqrstuvwxyz23456789"                     # no look-alike characters
+_mt_tries: dict[tuple[int, str], list] = {}                          # (user, code) -> [wrong guesses, locked until]
+_mt_book_lock = asyncio.Lock()
+
+
+def _mt_hash(password: str, salt: str) -> str:
+    return hashlib.pbkdf2_hmac("sha256", password.strip().lower().encode(), bytes.fromhex(salt), 120_000).hex()
+
+
+def _mt_check(m: dict, password: str) -> bool:
+    return hmac.compare_digest(_mt_hash(password, m["salt"]), m["hash"])
+
+
+def _mt_gen_password() -> str:
+    rng = random.SystemRandom()
+    return "".join(rng.choice(_PW_ALPHABET) for _ in range(6))
+
+
+def _mt_people(m: dict) -> list[int]:
+    """Who gets access when the meeting starts: the host, everyone invited who did not decline, and anyone who came in with the password."""
+    return list(dict.fromkeys([m["by"]] + [u for u in m["inv"] if u not in m["dec"]] + m["joined"]))
+
+
+def _mt_length(m: dict) -> str:
+    mins = (m["end"] - m["start"]) // 60
+    return f"{mins // 60} h" + (f" {mins % 60} min" if mins % 60 else "") if mins >= 60 else f"{mins} min"
+
+
+def _mt_conflict(room: int, start: int, end: int, exclude: str | None = None) -> dict | None:
+    return next((x for x in EXTRAS.meetings.values() if x["room"] == room and x["id"] != exclude
+                 and x["start"] - MEETING_BUFFER_SECONDS < end and start < x["end"] + MEETING_BUFFER_SECONDS), None)
+
+
+def _mt_free_room(start: int, end: int, exclude: str | None = None) -> int | None:
+    return next((r for r in MEETING_ROOM_IDS if _mt_conflict(r, start, end, exclude) is None), None)
+
+
+def _mt_next_free(start: int, minutes: int) -> int | None:
+    """The earliest time at or after `start` when some room is free for `minutes`."""
+    best = None
+    for room in MEETING_ROOM_IDS:
+        t = start
+        for _ in range(60):
+            clash = _mt_conflict(room, t, t + minutes * 60)
+            if clash is None:
+                break
+            t = clash["end"] + MEETING_BUFFER_SECONDS
+        best = t if best is None else min(best, t)
+    return best
+
+
+def _mt_embed(m: dict, state: str | None = None) -> discord.Embed:
+    state = state or m["status"]
+    colors = {"scheduled": discord.Color.blurple(), "live": discord.Color.green(), "ended": discord.Color.light_grey(), "cancelled": discord.Color.red()}
+    titles = {"scheduled": "📅 Meeting scheduled", "live": "🟢 Meeting is live", "ended": "⚫ Meeting ended", "cancelled": "🚫 Meeting cancelled"}
+    e = discord.Embed(title=f"{titles[state]}: {m['title']}", color=colors[state])
+    e.add_field(name="👤 Host", value=f"<@{m['by']}>", inline=True)
+    e.add_field(name="🕒 When", value=f"<t:{m['start']}:F>\n<t:{m['start']}:R>", inline=True)
+    e.add_field(name="⏳ Length", value=_mt_length(m), inline=True)
+    e.add_field(name="🔒 Room", value=f"<#{m['room']}>", inline=True)
+    e.add_field(name="👥 People", value=f"{len(m['inv'])} invited · {len(m['joined'])} joined with the password · max {m['max']}", inline=True)
+    e.add_field(name="🔑 Code", value=f"`{m['id']}`", inline=True)
+    if state in ("scheduled", "live"):
+        e.description = ("Invited? Watch your private messages. Have the password from the host? Press **🔑 Enter the password** below, or use `/meetjoin` with the code. "
+                         "Only invited people and people with the password get into the voice room.")
+    return e
+
+
+def _mt_invite_embed(m: dict, answer: str | None = None) -> discord.Embed:
+    e = discord.Embed(title=f"📨 You're invited: {m['title']}", color=discord.Color.blurple(),
+                      description=f"<@{m['by']}> invited you to a private voice meeting.\n\n🕒 <t:{m['start']}:F> (<t:{m['start']}:R>)\n⏳ {_mt_length(m)}\n🔒 Room: <#{m['room']}>\n"
+                                  "You do **not** need a password. When it starts I give you access and send you a message.")
+    e.set_footer(text={"acc": "You accepted ✅ (you can still press Decline)", "dec": "You declined ❌ (you can still press Accept)"}.get(answer, "Please answer: Accept or Decline") + f" · code {m['id']}")
+    return e
+
+
+def _mt_invite_view(code: str) -> discord.ui.View:
+    view = discord.ui.View(timeout=None)                             # no callbacks: the raw on_interaction listener answers them
+    view.add_item(discord.ui.Button(label="Accept", emoji="✅", style=discord.ButtonStyle.success, custom_id=f"{MT_PREFIX}acc:{code}"))
+    view.add_item(discord.ui.Button(label="Decline", emoji="❌", style=discord.ButtonStyle.danger, custom_id=f"{MT_PREFIX}dec:{code}"))
+    return view
+
+
+def _mt_key_view(code: str) -> discord.ui.View:
+    view = discord.ui.View(timeout=None)
+    view.add_item(discord.ui.Button(label="Enter the password", emoji="🔑", style=discord.ButtonStyle.primary, custom_id=f"{MT_PREFIX}key:{code}"))
+    return view
+
+
+async def _mt_set(channel, target, **perms) -> bool:
+    try:
+        await channel.set_permissions(target, reason="Milo: private meeting", **perms)
+        return True
+    except (discord.Forbidden, discord.HTTPException):
+        logger.warning("Couldn't change permissions on %s", getattr(channel, "id", "?"), exc_info=True)
+        return False
+
+
+async def _mt_clear(channel, target) -> bool:
+    try:
+        await channel.set_permissions(target, overwrite=None, reason="Milo: the meeting is over")
+        return True
+    except (discord.Forbidden, discord.HTTPException):
+        logger.warning("Couldn't remove permissions on %s", getattr(channel, "id", "?"), exc_info=True)
+        return False
+
+
+async def _mt_lock_room(guild, room) -> list[str]:
+    """Nobody can connect or speak unless given access one by one. Managers always can. Returns what failed (empty = fine)."""
+    problems = []
+    if not await _mt_set(room, guild.default_role, connect=False, speak=False):
+        problems.append("lock the room for everyone")
+    role = guild.get_role(MANAGER_ROLE_ID) if MANAGER_ROLE_ID else None
+    if role is not None and not await _mt_set(room, role, view_channel=True, connect=True, speak=True):
+        problems.append("give managers access")
+    return problems
+
+
+async def _mt_grant(room, member) -> bool:
+    return await _mt_set(room, member, view_channel=True, connect=True, speak=True)
+
+
+async def _mt_refresh(m: dict, state: str | None = None, view: bool = True) -> None:
+    """Update the public announcement (its state, and its button while the meeting can still be joined)."""
+    if not m.get("msg"):
+        return
+    msg = await _drop_message(m)
+    if msg is None:
+        return
+    try:
+        await msg.edit(embed=_mt_embed(m, state), view=_mt_key_view(m["id"]) if view else None)
+    except discord.HTTPException:
+        logger.warning("Couldn't update the meeting announcement %s", m["msg"])
+
+
+async def _mt_send_invites(m: dict) -> None:
+    failed = []
+    for i, uid in enumerate(m["inv"]):
+        if i:
+            await asyncio.sleep(MEETING_DM_GAP)
+        if not await _sg_dm_user(uid, "", embed=_mt_invite_embed(m), view=_mt_invite_view(m["id"])):
+            failed.append(f"<@{uid}>")
+    if failed:
+        await _sg_dm_user(m["by"], f"📪 I couldn't send the invitation to: {', '.join(failed)} (their private messages are closed). Tell them yourself! The meeting code is `{m['id']}`.")
+    await log_event(f"📅 Meeting `{m['id']}` invitations: {len(m['inv']) - len(failed)} sent" + (f", {len(failed)} failed ({', '.join(failed)})." if failed else "."))
+
+
+def _mt_validate(owner_id: int, plan: dict, exclude: str | None = None) -> tuple[int | None, int, int, str | None]:
+    """(room, start, end, error). The same checks the wizard shows and the booking enforces."""
+    now = int(time.time())
+    start = plan["start"] or now
+    end = start + plan["minutes"] * 60
+    if not MEETING_ROOM_IDS:
+        return None, start, end, "No meeting rooms are set up yet (a manager has to set MEETING_ROOM_IDS)."
+    if not MEETING_ANNOUNCE_CHANNEL_ID:
+        return None, start, end, "The announcement channel isn't set up (a manager has to set MEETING_ANNOUNCE_CHANNEL_ID or RESET_ANNOUNCE_CHANNEL_ID)."
+    mine = sum(1 for x in EXTRAS.meetings.values() if x["by"] == owner_id and x["id"] != exclude)
+    if mine >= MEETING_MAX_PER_USER:
+        return None, start, end, f"You already have {mine} meetings scheduled or running (the limit is {MEETING_MAX_PER_USER}). Cancel one first."
+    if not MEETING_MIN_MINUTES <= plan["minutes"] <= MEETING_MAX_MINUTES:
+        return None, start, end, f"A meeting lasts {MEETING_MIN_MINUTES} minutes to {MEETING_MAX_MINUTES // 60} hours."
+    if plan["start"] and plan["start"] < now + 60:
+        return None, start, end, "That start time has already passed. Pick a time at least a minute from now."
+    if start > now + MEETING_MAX_DAYS_AHEAD * 86400:
+        return None, start, end, f"That is too far away (the limit is {MEETING_MAX_DAYS_AHEAD} days)."
+    if len(plan["invites"]) + 1 > plan["max"]:
+        return None, start, end, f"You invited {len(plan['invites'])} people, but the limit is {plan['max']} people in all (with you). Raise the limit or invite fewer."
+    room = _mt_free_room(start, end, exclude)
+    if room is None:
+        nxt = _mt_next_free(start, plan["minutes"])
+        return None, start, end, ("All the meeting rooms are busy at that time." + (f" The next free time is <t:{nxt}:f>." if nxt else ""))
+    return room, start, end, None
+
+
+async def _mt_book(owner_id: int, plan: dict) -> tuple[bool, str, str | None]:
+    """Reserve a room, save the meeting, announce it and invite people. Returns (ok, text, password) — the password is shown ONCE."""
+    if not (POINTS.ready and EXTRAS.ready):
+        return False, _POINTS_UNAVAILABLE, None
+    blocked = frozen_block(owner_id)
+    if blocked:
+        return False, blocked, None
+    guild = _sg_guild()
+    if guild is None:
+        return False, "❌ I can't find the server right now.", None
+    async with _mt_book_lock:                                        # choosing a room and saving it is one step: two people can't get the same room
+        room, start, end, err = _mt_validate(owner_id, plan)
+        if err:
+            return False, "❌ " + err, None
+        pw = (plan.get("pw") or "").strip().lower() or _mt_gen_password()
+        salt = os.urandom(8).hex()
+        now = int(time.time())
+        m = {"id": f"{random.randrange(16 ** 6):06x}", "g": guild.id, "by": owner_id, "title": plan["title"][:60] or "Meeting", "start": start, "end": end, "room": room,
+             "inv": list(dict.fromkeys(plan["invites"])), "acc": [], "dec": [], "joined": [], "granted": [], "max": plan["max"], "salt": salt, "hash": _mt_hash(pw, salt),
+             "status": "scheduled", "ch": 0, "msg": 0, "at": now}
+        while m["id"] in EXTRAS.meetings:
+            m["id"] = f"{random.randrange(16 ** 6):06x}"
+        err = await EXTRAS.mt_put(m)
+        if err:
+            return False, "❌ I couldn't save the meeting (" + err + "). Nothing was booked.", None
+    posted = False
+    ch = await _sg_channel(MEETING_ANNOUNCE_CHANNEL_ID)
+    if ch is not None:
+        try:
+            sent = await ch.send(embed=_mt_embed(m), view=_mt_key_view(m["id"]), allowed_mentions=discord.AllowedMentions.none())
+            m["ch"], m["msg"] = ch.id, sent.id
+            await EXTRAS.mt_put(m)
+            posted = True
+        except discord.HTTPException:
+            logger.warning("Couldn't announce a meeting", exc_info=True)
+    task = asyncio.create_task(_mt_send_invites(m))
+    _background_tasks.add(task)
+    task.add_done_callback(_background_tasks.discard)
+    await log_event(f"📅 Meeting `{m['id']}` \"{m['title']}\" scheduled by <@{owner_id}> for <t:{start}:f> ({_mt_length(m)}), room <#{room}>, {len(m['inv'])} invited, max {m['max']}.")
+    text = [f"✅ **Meeting scheduled!** **{m['title']}** · <t:{start}:F> (<t:{start}:R>) · {_mt_length(m)} · room <#{room}>",
+            f"🔑 **Password (shown only now, write it down!):** `{pw}`",
+            f"📋 Meeting code: `{m['id']}`. Share the code and the password with people you want to let in (they use `/meetjoin` or the 🔑 button).",
+            f"📨 I'm sending {len(m['inv'])} invitation{'s' if len(m['inv']) != 1 else ''} with Accept / Decline. Invited people don't need the password."]
+    if not posted:
+        text.append("⚠️ I couldn't post the announcement. A manager may have to check the announcement channel.")
+    if start <= now + 5:
+        text.append("It starts in a few seconds. 🎙️")
+        starter = asyncio.create_task(_mt_start(m["id"]))
+        _background_tasks.add(starter)
+        starter.add_done_callback(_background_tasks.discard)
+    return True, "\n".join(text), pw
+
+
+async def _mt_start(code: str) -> None:
+    """The meeting time has come: lock the room and give the right people access, one by one."""
+    async with EXTRAS._mt_lock:
+        m = EXTRAS.meetings.get(code)
+        if m is None or m["status"] != "scheduled":
+            return
+        m["status"] = "live"
+        await EXTRAS.mt_put(m)
+    guild = _sg_guild()
+    room = guild.get_channel(m["room"]) if guild is not None else None
+    problems: list[str] = []
+    granted: list[int] = []
+    if room is None:
+        problems.append("find the voice room")
+    else:
+        problems += await _mt_lock_room(guild, room)
+        for uid in _mt_people(m):
+            member = await _sg_member(guild, uid)
+            if member is not None and await _mt_grant(room, member):
+                granted.append(uid)
+            elif member is not None:
+                problems.append(f"give access to {member.display_name}")
+    m["granted"] = granted
+    await EXTRAS.mt_put(m)
+    await _mt_refresh(m, "live")
+    for i, uid in enumerate(granted):
+        if i:
+            await asyncio.sleep(MEETING_DM_GAP)
+        await _sg_dm_user(uid, f"🟢 **{m['title']}** is live! Join the voice room: <#{m['room']}> (it ends <t:{m['end']}:R>).")
+    if problems:
+        await _sg_dm_user(m["by"], f"⚠️ Your meeting started, but I couldn't: {'; '.join(problems)}. Please tell a manager (I need Manage Channels / Manage Permissions on the meeting rooms).")
+    await log_event(f"🟢 Meeting `{code}` started: {len(granted)} people got access to <#{m['room']}>." + (f" ⚠️ Problems: {'; '.join(problems)}." if problems else ""))
+
+
+async def _mt_end(code: str, why: str = "it ended") -> bool:
+    """The meeting is over (or a manager ended it): take the access back, disconnect people, clean up. Works for a meeting that never started too."""
+    async with EXTRAS._mt_lock:
+        m = EXTRAS.meetings.get(code)
+        if m is None:
+            return False
+        was = m["status"]
+    guild = _sg_guild()
+    room = guild.get_channel(m["room"]) if guild is not None else None
+    kicked = 0
+    if was == "live" and room is not None:
+        for uid in m["granted"]:
+            member = guild.get_member(uid)
+            if member is not None:
+                await _mt_clear(room, member)
+        for member in list(getattr(room, "members", [])):               # whoever is still in the voice room (not managers) is disconnected
+            if not is_full_manager(member):
+                try:
+                    await member.move_to(None, reason="Milo: the meeting is over")
+                    kicked += 1
+                except (discord.Forbidden, discord.HTTPException):
+                    logger.warning("Couldn't disconnect %s", member.id, exc_info=True)
+    await _mt_refresh(m, "ended" if was == "live" else "cancelled", view=False)
+    if was == "scheduled":
+        for uid in m["inv"]:
+            await _sg_dm_user(uid, f"🚫 **{m['title']}** was cancelled.")
+    await EXTRAS.mt_drop(code)
+    await log_event(f"{'⚫' if was == 'live' else '🚫'} Meeting `{code}` \"{m['title']}\" {'ended' if was == 'live' else 'cancelled'} ({why}); access removed for {len(m['granted'])}, {kicked} disconnected.")
+    return True
+
+
+async def _meeting_loop() -> None:
+    """Background task (every 20 s): starts meetings when their time comes and ends them when it is over. Catches up after a restart."""
+    await bot.wait_until_ready()
+    while not (POINTS.ready and EXTRAS.ready):
+        await asyncio.sleep(5)
+    while True:
+        try:
+            await _meeting_tick()
+        except Exception:
+            logger.exception("Meeting tick failed")
+        await asyncio.sleep(20)
+
+
+async def _meeting_tick() -> None:
+    now = time.time()
+    for code, m in list(EXTRAS.meetings.items()):
+        if m["status"] == "scheduled" and m["end"] <= now:
+            await _mt_end(code, "its time passed while I was away")
+        elif m["status"] == "scheduled" and m["start"] <= now:
+            await _mt_start(code)
+        elif m["status"] == "live" and m["end"] <= now:
+            await _mt_end(code, "its time is up")
+
+
+def _mt_answer(code: str, uid: int, answer: str) -> str | None:
+    """Accept or decline an invitation. Returns an error text, or None."""
+    m = EXTRAS.meetings.get(code)
+    if m is None:
+        return "That meeting is over or was cancelled."
+    if uid not in m["inv"]:
+        return "That invitation is not for you."
+    for lst in (m["acc"], m["dec"]):
+        if uid in lst:
+            lst.remove(uid)
+    (m["acc"] if answer == "acc" else m["dec"]).append(uid)
+    return None
+
+
+async def _mt_try_password(uid: int, code: str, password: str, member) -> str:
+    """Someone types a meeting's password. Returns what to tell them."""
+    m = EXTRAS.meetings.get(code.strip().lower())
+    if m is None:
+        return "❌ I don't know a meeting with that code. Check the code the host gave you (it is 6 letters/numbers)."
+    if uid == m["by"] or (uid in m["inv"] and uid not in m["dec"]):
+        return "✅ You are already invited, so you don't need the password." + (f" Join the room: <#{m['room']}>" if m["status"] == "live" else f" I'll give you access when it starts <t:{m['start']}:R>.")
+    key = (uid, m["id"])
+    fails, until = _mt_tries.get(key, [0, 0])
+    if until > time.time():
+        return f"⏳ Too many wrong tries. Try again <t:{int(until)}:R>."
+    manager = member is not None and is_full_manager(member)
+    if not manager and not _mt_check(m, password):
+        fails += 1
+        if fails >= MEETING_PASS_TRIES:
+            _mt_tries[key] = [0, time.time() + MEETING_PASS_LOCK]
+            await log_event(f"🔑 <@{uid}> typed a wrong password for meeting `{m['id']}` {MEETING_PASS_TRIES} times: locked for {MEETING_PASS_LOCK // 60} minutes.")
+            return f"❌ Wrong password. That was try {MEETING_PASS_TRIES} of {MEETING_PASS_TRIES}: you are locked out for {MEETING_PASS_LOCK // 60} minutes."
+        _mt_tries[key] = [fails, 0]
+        return f"❌ Wrong password. {MEETING_PASS_TRIES - fails} {'try' if MEETING_PASS_TRIES - fails == 1 else 'tries'} left."
+    if uid in m["joined"]:
+        return "✅ You are already in." + (f" Join the room: <#{m['room']}>" if m["status"] == "live" else "")
+    if len(_mt_people(m)) >= m["max"]:
+        return f"🚫 That meeting is full ({m['max']} people)."
+    async with EXTRAS._mt_lock:
+        m["joined"].append(uid)
+        err = await EXTRAS.mt_put(m)
+    if err:
+        m["joined"].remove(uid)
+        return "I couldn't save that just now. Please try again."
+    _mt_tries.pop(key, None)
+    await log_event(f"🔑 <@{uid}> joined meeting `{m['id']}` with the password.")
+    await _sg_dm_user(m["by"], f"🔑 <@{uid}> entered the password for **{m['title']}** and will join.")
+    await _mt_refresh(m)
+    if m["status"] == "live":
+        guild = _sg_guild()
+        room = guild.get_channel(m["room"]) if guild is not None else None
+        if room is not None and member is not None and await _mt_grant(room, member):
+            m["granted"].append(uid)
+            await EXTRAS.mt_put(m)
+            return f"✅ Correct! You're in. Join the voice room now: <#{m['room']}>"
+        return "✅ Correct, but I couldn't give you access just now. Please tell a manager."
+    return f"✅ Correct! You're in. I'll give you access when it starts <t:{m['start']}:R> and send you a message."
+
+
+class _MtJoinModal(discord.ui.Modal, title="Enter a meeting"):
+    code = discord.ui.TextInput(label="Meeting code (6 letters/numbers)", min_length=3, max_length=12)
+    password = discord.ui.TextInput(label="Password", min_length=1, max_length=40)
+
+    def __init__(self, code: str | None = None) -> None:
+        super().__init__()
+        if code:
+            self.code.default = code
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        member = interaction.user if isinstance(interaction.user, discord.Member) else None
+        text = await _mt_try_password(interaction.user.id, str(self.code.value), str(self.password.value), member)
+        await interaction.response.send_message(text, ephemeral=True)
+
+
+@bot.tree.command(name="meetjoin", description="Enter a private voice meeting with its code and password.")
+async def meetjoin_slash(interaction: discord.Interaction):
+    if interaction.guild is not None and not is_allowed_guild(interaction.guild.id):
+        await interaction.response.send_message("This bot is not configured for this server.", ephemeral=True)
+        return
+    if not (POINTS.ready and EXTRAS.ready):
+        await interaction.response.send_message(_POINTS_UNAVAILABLE, ephemeral=True)
+        return
+    only = [m for m in EXTRAS.meetings.values()]
+    await interaction.response.send_modal(_MtJoinModal(only[0]["id"] if len(only) == 1 else None))
+
+
+# ---- /meet: the scheduling windows and your own meetings -------------------------------------------------------------------------
+_MT_STEPS = ("what", "when", "who", "secret", "review")
+_MT_MINUTES = (30, 60, 120, 180, 240)
+_MT_MAXES = (5, 10, 15, 25)
+
+
+class _MtTitleModal(discord.ui.Modal, title="Name your meeting"):
+    name = discord.ui.TextInput(label="Title", min_length=1, max_length=60)
+
+    def __init__(self, wiz: "MeetWizard") -> None:
+        super().__init__()
+        self.wiz = wiz
+        self.name.default = wiz.title
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        self.wiz.title = discord.utils.escape_mentions(str(self.name.value).strip()) or "Meeting"
+        await self.wiz._show(interaction)
+
+
+class _MtTimeModal(discord.ui.Modal, title="When does it start?"):
+    day = discord.ui.TextInput(label="Date (year-month-day)", placeholder="2026-12-26", min_length=8, max_length=10)
+    clock = discord.ui.TextInput(label="Time (24-hour, hour:minute)", placeholder="20:30", min_length=3, max_length=5)
+
+    def __init__(self, wiz: "MeetWizard") -> None:
+        super().__init__()
+        self.wiz = wiz
+        local = datetime.fromtimestamp(wiz.start or (int(time.time()) + 3600), _LIMIT_TZ)
+        self.day.default, self.clock.default = local.strftime("%Y-%m-%d"), local.strftime("%H:%M")
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        when = _parse_local_dt(f"{str(self.day.value).strip()} {str(self.clock.value).strip()}")
+        now = int(time.time())
+        if when is None:
+            msg = "❌ I couldn't read that. Use a date like `2026-12-26` and a time like `20:30`. Press the 📅 button to try again."
+        elif when < now + 60:
+            msg = "❌ That time has already passed. Pick a time at least a minute from now."
+        elif when > now + MEETING_MAX_DAYS_AHEAD * 86400:
+            msg = f"❌ That is too far away (the limit is {MEETING_MAX_DAYS_AHEAD} days)."
+        else:
+            self.wiz.start = when
+            await self.wiz._show(interaction)
+            return
+        await interaction.response.send_message(msg, ephemeral=True)
+
+
+class _MtPasswordModal(discord.ui.Modal, title="Choose your password"):
+    word = discord.ui.TextInput(label="Password (4 to 20 letters or numbers)", min_length=4, max_length=20)
+
+    def __init__(self, wiz: "MeetWizard") -> None:
+        super().__init__()
+        self.wiz = wiz
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        value = str(self.word.value).strip().lower()
+        if not re.fullmatch(r"[a-z0-9]{4,20}", value):
+            await interaction.response.send_message("❌ Use only letters and numbers (4 to 20), no spaces. Press the ✏️ button to try again.", ephemeral=True)
+            return
+        self.wiz.pw = value
+        await self.wiz._show(interaction)
+
+
+class MeetWizard(discord.ui.View):
+    """/meet → schedule: 1) title + length, 2) when, 3) who to invite, 4) password + size, 5) check and confirm. Nothing happens until Confirm."""
+
+    def __init__(self, owner_id: int, guild) -> None:
+        super().__init__(timeout=900)
+        self.owner_id, self.guild = owner_id, guild
+        self.step = "what"
+        self.title, self.minutes = "Meeting", 60
+        self.start = 0                                              # 0 = right now
+        self.selected: set[int] = set()
+        self.page = 0
+        self.pw = ""                                                # "" = Milo makes one
+        self.max = 10
+        self.done = False
+        self._render()
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        return interaction.user.id == self.owner_id
+
+    def current_embed(self) -> discord.Embed:
+        return self._render()
+
+    def plan(self) -> dict:
+        return {"title": self.title, "minutes": self.minutes, "start": self.start, "invites": sorted(self.selected), "max": self.max, "pw": self.pw}
+
+    def _add(self, label: str, cb, row: int, style=discord.ButtonStyle.secondary, emoji: str | None = None, disabled: bool = False) -> None:
+        btn = discord.ui.Button(label=label, style=style, emoji=emoji, row=row, disabled=disabled)
+        btn.callback = cb
+        self.add_item(btn)
+
+    def _nav(self, row: int, next_ok: bool = True) -> None:
+        i = _MT_STEPS.index(self.step)
+        if i:
+            self._add("Back", lambda it: self._go(it, _MT_STEPS[i - 1]), row, emoji="◀️")
+        self._add("Next", lambda it: self._go(it, _MT_STEPS[i + 1]), row, discord.ButtonStyle.primary, emoji="▶️", disabled=not next_ok)
+        self._add("Cancel", self._cancel, row, discord.ButtonStyle.danger, emoji="✖️")
+
+    async def _go(self, interaction: discord.Interaction, step: str) -> None:
+        self.step = step
+        await self._show(interaction)
+
+    async def _show(self, interaction: discord.Interaction) -> None:
+        await interaction.response.edit_message(content=None, embed=self._render(), view=self)
+
+    async def _cancel(self, interaction: discord.Interaction) -> None:
+        self.done = True
+        self.stop()
+        await interaction.response.edit_message(content="✖️ Cancelled. Nothing was scheduled.", embed=None, view=None)
+
+    async def on_timeout(self) -> None:
+        self.done = True
+
+    def members(self) -> list:
+        return sorted((m for m in self.guild.members if not m.bot and m.id != self.owner_id), key=lambda m: ((m.display_name or "").lower(), m.id))
+
+    def _render(self) -> discord.Embed:
+        self.clear_items()
+        pos = _MT_STEPS.index(self.step) + 1
+        e = discord.Embed(color=discord.Color.blurple(), title=f"📅 Schedule a meeting — step {pos} of {len(_MT_STEPS)}")
+        e.set_footer(text="Nothing is scheduled until you press Confirm on the last step · ◀️ Back · ✖️ Cancel")
+        if self.step == "what":
+            e.description = (f"**What is it called, and how long is it?**\n\nTitle: **{self.title}**  — press ✏️ to change it.\nLength: **{_mt_length({'start': 0, 'end': self.minutes * 60})}** — tap a length.\n\n"
+                             "A meeting uses one of the **private voice rooms**. Only the people you invite (and people who know the password) can get in. "
+                             f"There are only **{len(MEETING_ROOM_IDS)}** rooms, so two meetings can't overlap more than that.")
+            self._add("Change the title", self._title_modal, 0, discord.ButtonStyle.primary, emoji="✏️")
+            for k, mins in enumerate(m for m in _MT_MINUTES if m <= MEETING_MAX_MINUTES):
+                self._add(_mt_length({"start": 0, "end": mins * 60}), self._pick_minutes(mins), 1, discord.ButtonStyle.success if mins == self.minutes else discord.ButtonStyle.secondary)
+            self._nav(2)
+        elif self.step == "when":
+            room, start, end, err = _mt_validate(self.owner_id, self.plan())
+            e.description = ("**When does it start?**\n\n"
+                             f"Right now: **{'right away' if not self.start else f'<t:{self.start}:F> (<t:{self.start}:R>)'}**\n"
+                             "• ▶️ **Start now** — I open the room in a few seconds.\n• 📅 **Pick date & time** — type a date and a 24-hour time.\n\n"
+                             + (f"✅ A room is free then: <#{room}>" if err is None else f"❌ {err}"))
+            self._add("Start now", self._pick_now, 0, discord.ButtonStyle.success if not self.start else discord.ButtonStyle.secondary, emoji="▶️")
+            self._add("Pick date & time", self._time_modal, 0, discord.ButtonStyle.success if self.start else discord.ButtonStyle.secondary, emoji="📅")
+            self._nav(1, next_ok=err is None)
+        elif self.step == "who":
+            people = self.members()
+            pages = max(1, -(-len(people) // _SG_PAGE))
+            self.page = min(self.page, pages - 1)
+            chunk = people[self.page * _SG_PAGE:(self.page + 1) * _SG_PAGE]
+            names = ", ".join(m.display_name for m in people if m.id in self.selected)
+            e.description = ("**👥 Who do you want to invite?**\n\nTap a name to invite them (**green = invited**). Tap again to remove. You don't need to pick yourself: you are the host.\n"
+                             "Invited people get a private message with **Accept / Decline** and can join **without the password**.\n"
+                             "You can also invite nobody and just share the password.\n\n"
+                             f"Page **{self.page + 1}/{pages}** · invited **{len(self.selected)}**: " + (names[:700] if names else "nobody yet"))
+            for k, m in enumerate(chunk):
+                self._add((m.display_name or str(m.id))[:20], self._toggle(m.id), k // 5, discord.ButtonStyle.success if m.id in self.selected else discord.ButtonStyle.secondary)
+            self._add("Clear", self._clear, 3, emoji="🧹", disabled=not self.selected)
+            self._add("Previous people", self._page_move(-1), 3, emoji="⬅️", disabled=self.page == 0)
+            self._add("More people", self._page_move(1), 3, emoji="➡️", disabled=self.page >= pages - 1)
+            self._nav(4)
+        elif self.step == "secret":
+            e.description = ("**🔑 Password and size**\n\nPeople who are **not** invited need a password to get in. "
+                             f"Right now: **{'I make a random one for you' if not self.pw else 'your own password (hidden)'}**.\n"
+                             "• 🎲 **Make one for me** — a random 6-letter password. I show it to you **once**, when you confirm.\n"
+                             "• ✏️ **I'll type my own** — 4 to 20 letters or numbers.\n\n"
+                             f"**How many people at most?** (you + invited + people who use the password) — now **{self.max}**.")
+            self._add("Make one for me", self._auto_pw, 0, discord.ButtonStyle.success if not self.pw else discord.ButtonStyle.secondary, emoji="🎲")
+            self._add("I'll type my own", self._pw_modal, 0, discord.ButtonStyle.success if self.pw else discord.ButtonStyle.secondary, emoji="✏️")
+            for mx in _MT_MAXES:
+                self._add(f"{mx} people", self._pick_max(mx), 1, discord.ButtonStyle.success if mx == self.max else discord.ButtonStyle.secondary)
+            self._nav(2)
+        else:
+            plan = self.plan()
+            room, start, end, err = _mt_validate(self.owner_id, plan)
+            invited = ", ".join(m.display_name for m in self.members() if m.id in self.selected) or "nobody"
+            e.title = "📅 Schedule a meeting — check everything"
+            e.description = "**✅ Last step!** Look at everything, then press **Confirm**. Nothing is scheduled before that."
+            e.add_field(name="📝 Meeting", value=f"**{self.title}** · {_mt_length({'start': 0, 'end': self.minutes * 60})}", inline=False)
+            e.add_field(name="🕒 Starts", value="right away" if not self.start else f"<t:{self.start}:F> (<t:{self.start}:R>)", inline=True)
+            e.add_field(name="🔒 Room", value=f"<#{room}>" if room else "—", inline=True)
+            e.add_field(name="👥 Invited", value=invited[:900], inline=False)
+            e.add_field(name="🔑 Password", value="a random one (shown once after Confirm)" if not self.pw else "the one you typed", inline=True)
+            e.add_field(name="👪 Max people", value=str(self.max), inline=True)
+            if err:
+                e.add_field(name="❌ Fix this first", value=err[:1000], inline=False)
+            self._add("Back", lambda it: self._go(it, "secret"), 0, emoji="◀️")
+            self._add("Confirm", self._confirm, 0, discord.ButtonStyle.success, emoji="✅", disabled=err is not None)
+            self._add("Cancel", self._cancel, 0, discord.ButtonStyle.danger, emoji="✖️")
+        return e
+
+    # ---- callbacks ----
+    async def _title_modal(self, interaction: discord.Interaction) -> None:
+        await interaction.response.send_modal(_MtTitleModal(self))
+
+    async def _time_modal(self, interaction: discord.Interaction) -> None:
+        await interaction.response.send_modal(_MtTimeModal(self))
+
+    async def _pw_modal(self, interaction: discord.Interaction) -> None:
+        await interaction.response.send_modal(_MtPasswordModal(self))
+
+    async def _pick_now(self, interaction: discord.Interaction) -> None:
+        self.start = 0
+        await self._show(interaction)
+
+    async def _auto_pw(self, interaction: discord.Interaction) -> None:
+        self.pw = ""
+        await self._show(interaction)
+
+    def _pick_minutes(self, mins: int):
+        async def cb(interaction: discord.Interaction) -> None:
+            self.minutes = mins
+            await self._show(interaction)
+        return cb
+
+    def _pick_max(self, mx: int):
+        async def cb(interaction: discord.Interaction) -> None:
+            self.max = mx
+            await self._show(interaction)
+        return cb
+
+    def _toggle(self, uid: int):
+        async def cb(interaction: discord.Interaction) -> None:
+            self.selected.symmetric_difference_update({uid})
+            await self._show(interaction)
+        return cb
+
+    async def _clear(self, interaction: discord.Interaction) -> None:
+        self.selected.clear()
+        await self._show(interaction)
+
+    def _page_move(self, delta: int):
+        async def cb(interaction: discord.Interaction) -> None:
+            self.page += delta
+            await self._show(interaction)
+        return cb
+
+    async def _confirm(self, interaction: discord.Interaction) -> None:
+        if self.done:
+            return
+        self.done = True
+        self.stop()
+        await interaction.response.edit_message(content="⏳ One moment…", embed=None, view=None)
+        ok, text, pw = await _mt_book(self.owner_id, self.plan())
+        await interaction.edit_original_response(content=text)
+
+
+def _mt_mine_embed(uid: int) -> discord.Embed:
+    mine = sorted((m for m in EXTRAS.meetings.values() if m["by"] == uid), key=lambda m: m["start"])
+    e = discord.Embed(title="📅 Your meetings", color=discord.Color.blurple())
+    if mine:
+        e.description = "\n".join(f"`{m['id']}` **{m['title']}** · {'🟢 live' if m['status'] == 'live' else '📅 scheduled'} · <t:{m['start']}:f> · {_mt_length(m)} · <#{m['room']}> · "
+                                  f"{len(m['inv'])} invited ({len(m['acc'])} accepted, {len(m['dec'])} declined) · {len(m['joined'])} joined with the password" for m in mine)[:3900]
+    else:
+        e.description = "You have no meetings. Press **Schedule a meeting** to make one."
+    e.set_footer(text=f"Rooms: {len(MEETING_ROOM_IDS)} · you can have {MEETING_MAX_PER_USER} at once · /meetjoin to enter a meeting with a password")
+    return e
+
+
+class MeetPanel(discord.ui.View):
+    """/meet: schedule a new meeting, or manage the ones you have (cancel/end, new password)."""
+
+    def __init__(self, owner_id: int, guild) -> None:
+        super().__init__(timeout=600)
+        self.owner_id, self.guild = owner_id, guild
+        self.picked: str | None = None
+        self._build()
+
+    def _mine(self) -> list[dict]:
+        return sorted((m for m in EXTRAS.meetings.values() if m["by"] == self.owner_id), key=lambda m: m["start"])
+
+    def _build(self) -> None:
+        self.clear_items()
+        btn = discord.ui.Button(label="Schedule a meeting", emoji="➕", style=discord.ButtonStyle.success, row=0)
+        btn.callback = self._new
+        self.add_item(btn)
+        mine = self._mine()
+        if mine:
+            sel = discord.ui.Select(placeholder="Pick one of your meetings to manage…", row=1,
+                                    options=[discord.SelectOption(label=f"{m['title']}"[:100], value=m["id"], description=f"{m['id']} · {'live' if m['status'] == 'live' else 'scheduled'}",
+                                                                  default=m["id"] == self.picked) for m in mine[:25]])
+            sel.callback = self._pick
+            self.add_item(sel)
+            live = next((m for m in mine if m["id"] == self.picked), None)
+            cancel = discord.ui.Button(label="End it now" if live and live["status"] == "live" else "Cancel it", emoji="🗑️", style=discord.ButtonStyle.danger, row=2, disabled=live is None)
+            cancel.callback = self._cancel
+            self.add_item(cancel)
+            newpw = discord.ui.Button(label="New password", emoji="🔑", style=discord.ButtonStyle.secondary, row=2, disabled=live is None)
+            newpw.callback = self._newpw
+            self.add_item(newpw)
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        return interaction.user.id == self.owner_id
+
+    async def _new(self, interaction: discord.Interaction) -> None:
+        wiz = MeetWizard(self.owner_id, self.guild)
+        await interaction.response.edit_message(embed=wiz.current_embed(), view=wiz)
+
+    async def _pick(self, interaction: discord.Interaction) -> None:
+        self.picked = (interaction.data or {}).get("values", [None])[0]
+        self._build()
+        await interaction.response.edit_message(embed=_mt_mine_embed(self.owner_id), view=self)
+
+    async def _cancel(self, interaction: discord.Interaction) -> None:
+        m = EXTRAS.meetings.get(self.picked or "")
+        if m is None or m["by"] != self.owner_id:
+            await interaction.response.send_message("That meeting is already over.", ephemeral=True)
+            return
+        await _mt_end(m["id"], "the host ended it")
+        self.picked = None
+        self._build()
+        await interaction.response.edit_message(content="🗑️ Done.", embed=_mt_mine_embed(self.owner_id), view=self)
+
+    async def _newpw(self, interaction: discord.Interaction) -> None:
+        m = EXTRAS.meetings.get(self.picked or "")
+        if m is None or m["by"] != self.owner_id:
+            await interaction.response.send_message("That meeting is already over.", ephemeral=True)
+            return
+        pw = _mt_gen_password()
+        m["salt"] = os.urandom(8).hex()
+        m["hash"] = _mt_hash(pw, m["salt"])
+        err = await EXTRAS.mt_put(m)
+        if err:
+            await interaction.response.send_message("I couldn't save that. The old password still works.", ephemeral=True)
+            return
+        await log_event(f"🔑 Meeting `{m['id']}`: the host <@{self.owner_id}> made a new password.")
+        await interaction.response.send_message(f"🔑 New password for **{m['title']}** (shown only now): `{pw}`\nThe old one doesn't work any more. People who are already in stay in.", ephemeral=True)
+
+
+@bot.tree.command(name="meet", description="Schedule a private voice meeting with a password, or manage your meetings.")
+async def meet_slash(interaction: discord.Interaction):
+    if interaction.guild is not None and not is_allowed_guild(interaction.guild.id):
+        await interaction.response.send_message("This bot is not configured for this server.", ephemeral=True)
+        return
+    if not (POINTS.ready and EXTRAS.ready):
+        await interaction.response.send_message(_POINTS_UNAVAILABLE, ephemeral=True)
+        return
+    if not MEETING_ROOM_IDS:
+        await interaction.response.send_message("📅 Meetings aren't set up yet: a manager has to set `MEETING_ROOM_IDS`.", ephemeral=True)
+        return
+    blocked = frozen_block(interaction.user.id)
+    if blocked:
+        await interaction.response.send_message(blocked, ephemeral=True)
+        return
+    guild = interaction.guild or _sg_guild()
+    await interaction.response.send_message(embed=_mt_mine_embed(interaction.user.id), view=MeetPanel(interaction.user.id, guild), ephemeral=True)
+
+
+async def handle_mt_click(interaction: discord.Interaction, custom_id: str) -> None:
+    """The persistent meeting buttons: Accept / Decline in the invitation DM, 🔑 on the announcement."""
+    parts = custom_id.split(":")
+    kind, code = (parts[1] if len(parts) > 1 else ""), (parts[2] if len(parts) > 2 else "")
+    uid = interaction.user.id
+    if kind in ("acc", "dec"):
+        err = _mt_answer(code, uid, kind)
+        if err:
+            await interaction.response.send_message(err, ephemeral=True)
+            return
+        m = EXTRAS.meetings[code]
+        await EXTRAS.mt_put(m)
+        await interaction.response.edit_message(embed=_mt_invite_embed(m, kind), view=_mt_invite_view(code))
+        if kind == "acc" and m["status"] == "live" and uid not in m["granted"]:                    # accepted after it started: let them in right away
+            guild = _sg_guild()
+            room = guild.get_channel(m["room"]) if guild is not None else None
+            member = await _sg_member(guild, uid) if guild is not None else None
+            if room is not None and member is not None and await _mt_grant(room, member):
+                m["granted"].append(uid)
+                await EXTRAS.mt_put(m)
+                await _sg_dm_user(uid, f"🟢 **{m['title']}** is already live! Join the voice room: <#{m['room']}>")
+        await _sg_dm_user(m["by"], f"{'✅' if kind == 'acc' else '❌'} <@{uid}> {'accepted' if kind == 'acc' else 'declined'} **{m['title']}**.")
+        await log_event(f"📅 Meeting `{code}`: <@{uid}> {'accepted' if kind == 'acc' else 'declined'}.")
+        return
+    if kind == "key":
+        if interaction.guild_id is not None and not is_allowed_guild(interaction.guild_id):
+            await interaction.response.send_message("This bot is not configured for this server.", ephemeral=True)
+            return
+        await interaction.response.send_modal(_MtJoinModal(code))
+
+
+# ---- managers: ?meeting list | end <code|all> | join <code> | setup ---------------------------------------------------------------
+async def _mt_manager_command(arg: str, mgr: discord.Member, guild) -> str:
+    sub = arg.split(None, 1)[0].lower() if arg else "list"
+    rest = arg.split(None, 1)[1].strip().lower() if len(arg.split(None, 1)) > 1 else ""
+    if sub in ("list", "status"):
+        if not EXTRAS.meetings:
+            return "ℹ️ No meetings are scheduled or running.\nUsage: `?meeting list` · `?meeting end <code|all>` · `?meeting join <code>` · `?meeting setup`"
+        rows = [f"`{m['id']}` {'🟢' if m['status'] == 'live' else '📅'} **{m['title']}** · host <@{m['by']}> · <t:{m['start']}:f>–<t:{m['end']}:t> · <#{m['room']}> · {len(_mt_people(m))}/{m['max']} people"
+                for m in sorted(EXTRAS.meetings.values(), key=lambda m: m["start"])]
+        return "📅 **Meetings**\n" + "\n".join(rows)
+    if sub in ("end", "stop", "cancel"):
+        codes = list(EXTRAS.meetings) if rest == "all" else [rest]
+        if not rest:
+            return "Usage: `?meeting end <code>` or `?meeting end all`."
+        done = [c for c in codes if await _mt_end(c, f"ended by manager <@{mgr.id}>")]
+        return f"✅ Ended {len(done)} meeting{'s' if len(done) != 1 else ''}." if done else "❌ I don't know a meeting with that code. `?meeting list` shows them."
+    if sub == "join":
+        m = EXTRAS.meetings.get(rest)
+        if m is None:
+            return "❌ I don't know a meeting with that code. `?meeting list` shows them."
+        room = guild.get_channel(m["room"])
+        if room is None or not await _mt_grant(room, mgr):
+            return "❌ I couldn't give you access (I need Manage Channels / Manage Permissions on the room)."
+        if mgr.id not in m["granted"]:
+            m["granted"].append(mgr.id)
+            await EXTRAS.mt_put(m)
+        await log_event(f"📅 Manager <@{mgr.id}> joined meeting `{m['id']}`.")
+        return f"✅ You can join now: <#{m['room']}>"
+    if sub == "setup":
+        if not MEETING_ROOM_IDS:
+            return "❌ `MEETING_ROOM_IDS` is empty. Put the voice channel IDs there (comma-separated)."
+        out = []
+        for rid in MEETING_ROOM_IDS:
+            room = guild.get_channel(rid)
+            if room is None:
+                out.append(f"<#{rid}> — ❌ not found")
+                continue
+            problems = await _mt_lock_room(guild, room)
+            out.append(f"<#{rid}> — " + ("✅ locked (nobody can connect or speak unless added), managers allowed" if not problems else "⚠️ couldn't " + "; ".join(problems)))
+        await log_event(f"📅 `?meeting setup` by <@{mgr.id}>: " + " · ".join(out))
+        return "🔒 **Meeting rooms**\n" + "\n".join(out)
+    return "Usage: `?meeting list` · `?meeting end <code|all>` · `?meeting join <code>` · `?meeting setup`"
+
+
+# ---------------------------------------------------------------------------
 # 🎅 SURPRISE: a person a manager allowed (?eventgive) secretly gives the SAME amount of their own points to everybody (or to
 # some named people). Milo shows them a preview first. Optional guessing game ("find the giver"): while it runs nobody's points
 # are shown to others, everybody who got the gift can vote once, and Milo pays a bonus (a % of the gift) to every right guess.
@@ -14473,7 +15381,7 @@ async def _sg_dm_user(uid: int, text: str, **kw) -> bool:
     """A private message to one person. Never raises."""
     try:
         user = bot.get_user(uid) or await bot.fetch_user(uid)
-        await user.send(text, **kw)
+        await user.send(text or None, **kw)
         return True
     except Exception:
         logger.warning("Couldn't DM %s", uid)
@@ -15990,6 +16898,8 @@ async def on_interaction(interaction: discord.Interaction):
             await handle_pd_click(interaction, custom_id)
         elif custom_id.startswith(SV_PREFIX):
             await handle_sv_click(interaction, custom_id)
+        elif custom_id.startswith(MT_PREFIX):
+            await handle_mt_click(interaction, custom_id)
         # else: not a button we recognize -- ignore silently.
 
     except Exception:
