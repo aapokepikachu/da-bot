@@ -73,7 +73,9 @@ A single-server, **cat-themed** Discord bot written in **Python 3.12+** with **d
 
 ```
 da-bot/
-├── bot.py             # All bot logic (one file)
+├── bot.py             # The entry point: imports, then loads every part in milo/ (see section 36). Start command: python bot.py
+├── milo/              # The bot itself, split into 20 parts by topic (section 36)
+├── tools/lint.py      # Joins the parts and runs pyflakes on them: python tools/lint.py
 ├── requirements.txt   # Python dependencies
 ├── .env.example       # Placeholder environment variables (safe to commit)
 ├── .gitignore         # Keeps .env and local junk out of git
@@ -81,6 +83,7 @@ da-bot/
 └── tests/
     └── test_milo.py   # Offline test-suite (fake Upstash, mocked Discord; needs no network)
 ```
+*(Where this README says "in `bot.py`", the code is now in one of the files in `milo/`: search the folder, or see the table in section 36.)*
 
 ## 2. Local setup
 
@@ -1206,7 +1209,7 @@ temporarily due to exceeding global rate limits.
 ### Automated tests
 ```bash
 DISCORD_TOKEN=x python -m pytest tests -q     # offline: fake Upstash, mocked Discord, no network needed
-python -m pyflakes bot.py
+python tools/lint.py                          # pyflakes over bot.py + every part in milo/ (a part alone would show every other part's names as undefined)
 ```
 The suite (`tests/test_milo.py`) covers the economy, the shop and catalog, Inspect Cards and `/customize`, tags and `/inventory`, the manager commands, redeem codes, seasons, the lottery, all Gamblin games' logic and Present Drops. It does **not** cover real Discord (how layouts render, rate limits, Crash edit speed) or a real Upstash database.
 
@@ -1464,3 +1467,46 @@ Someone schedules a **private voice meeting** with a password. Milo does not cre
 **Data:** Redis hash `milo:meetings` (`m:<code>`). Saved at every change, survives restarts, part of `?backup` / `?restore` (only meetings that have not ended). A background task checks every 20 seconds, so start and end can be up to ~20 seconds late; after downtime it catches up (a meeting whose time fully passed is cleaned up without opening the room).
 
 **Not verified on real Discord:** the permission changes and disconnecting (the tests use fake channels), the look of the screens, and DM delivery. Test with one room first: set `MEETING_ROOM_IDS`, run `?meeting setup`, then schedule a 15-minute meeting for yourself and a friend.
+
+
+## 36. Code layout: `bot.py` and the `milo/` parts
+
+`bot.py` used to be one 17,000-line file. It is now a small entry file plus **20 parts** in `milo/`, grouped by topic. `bot.py` holds the imports and, at the end, a loader that runs every part **in order into the one shared namespace of the `bot` module**. That means:
+- every function can still see every other function, exactly like before, and `python bot.py` (the Render start command) is unchanged;
+- the tests still patch `bot.<name>` and it still works;
+- a part is **not** a normal importable module (it is run, not imported). To lint, use `python tools/lint.py`, which joins the parts first.
+
+| Part (`milo/…`) | What is in it |
+|---|---|
+| `core` | logging, all settings read from the environment, the points name/emoji, the game-token name/emoji (`HOST_TOKEN_*`), content pools, the Discord client and `setup_hook` (starts the background loops with `_spawn`) |
+| `ui_common` | the shared base of every button-by-button screen (`OwnerView`: owner check, `_add`, `_setter`, steps, picking people with pages) and the one date-and-time window (`DateTimeModal`) |
+| `basic_commands` | `/join`, the cat corner, `/rps`, trivia, reactions, lookups, utility, fun, `/ask` |
+| `points` | `PointsManager`, `/slots`, `/points` (with the inventory/shop buttons), `/leaderboard`, `/help` (built from the command tree, so it never goes stale) |
+| `text_commands` | slash-command error handling, `?send`, `?rolemenu` |
+| `gamblin_core` | the Gamblin session base class and shared buttons (`_gb`, `_gview`: at most 4 buttons per row) |
+| `games` | Blackjack, Duck Race, Roulette, Lucky Dice, Higher or Lower, Crash |
+| `daily_pay_stats` | `/daily`, `/pay`, `/gamblinstats`, `/nleaderboard` |
+| `backup_schedule` | `?backup` / `?restore` (with the "compared with now" preview), the data cleaners, `?announce`, scheduled Gamblin |
+| `daily_schedule` | the daily Gamblin schedule, the midnight announcement, the lottery |
+| `catalog_shop` | the cosmetics catalog and `/shop` |
+| `extras` | `ExtraData`: codes, limited shop, seasons, drops, bonus events, quests, game tokens, hosted games, meetings, surprise (all saved in Redis) |
+| `economy_quests` | the economy ledger and `/quest` |
+| `events` | Present Drops, bonus events (running **and scheduled**), `?economy`, the **weekly economy report**, `?status`, `_restart_timers` |
+| `profile` | `/inventory`, `/inspect`, `/customize`, `/redeem` |
+| `manager` | the hidden manager `?` commands |
+| `host` | the Golden Paw token, `/host`, `/queue`, the shop's Misc screen |
+| `meetings` | `/meet`, `/meetjoin`, `?meeting`, the meeting loop (start, 5-minute warning, extend, end) |
+| `surprise` | `?surprise`, `?shelp`, `?eventgive` |
+| `lifecycle` | `on_message` (the `?` commands, **"did you mean" for managers**, the reply when someone tags Milo), the persistent button router, lifecycle logging, the HTTP server, the entry point |
+
+**Rules that keep it tidy** (the tests enforce the first two): no name is defined twice in the whole bot (the tests list any duplicate); every file in `milo/` must be in `PARTS` in `bot.py`; a new screen with buttons should extend `OwnerView`, a new date question should use `DateTimeModal`, and a long-running loop should be started with `_spawn(name, coro)` (then `?status` shows it).
+
+### Added in v7.9
+- **Mobile buttons:** Gamblin buttons are at most 4 per row (the duck picker 3) and long labels were shortened ("🔒 Lock 50", "🖐 Manual 50", "Bet →", "← Amount", "⏫ Double", "✂️ Split") so Discord does not cut them to "…". The relative times (`<t:…:R>`) stay live, which is how Discord draws them.
+- **`/help`** lists every command (built from the command tree) and explains hosting and meetings.
+- **"Did you mean"**: when a manager mistypes a `?command`, Milo suggests the closest ones (only to managers; hidden commands are never suggested). **Tagging Milo** with nothing else (or "help") points to `/help` (once per person every 20 seconds).
+- **`?status`** now also shows every background loop (✅ running / ❌ stopped, with the error) and the hosting, meeting and surprise state.
+- **Scheduled bonus events:** `?bonus start "Name" daily +20 … at 2026-12-25 00:00` or `in 2h`. The hours/days of the end count from the start, the event is announced when it starts, it shows in `?bonus list`, `?bonus stop` cancels it, and it survives a restart and a restore.
+- **Weekly economy report:** every new ISO week Milo posts last week's ledger (created/removed by category) to the log channel (managers only). The first run after deploying only remembers the week. It is the same report as `?economy`, over the 7 full days before today.
+- **Backup / restore:** backups say which Milo version made them; the `?restore` confirmation says how many players are new, changed, the same, or only in the current data; everything added since v7.3 (game tokens, hosted games, meetings, surprise, scheduled bonuses, the weekly-report marker) is in the file and restored by the same rules.
+- **Meeting extras:** 5 minutes before the end Milo posts a notice in the announcement channel and DMs the host with an **Extend 30 min** button; the host (or a manager) can extend twice, only if the room is free for that time; `/meet` also has an Extend button.
