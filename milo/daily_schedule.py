@@ -72,7 +72,7 @@ def _games_hhmm(ts: int) -> str:
     return datetime.fromtimestamp(ts, _GAMES_TZ).strftime("%H:%M")
 
 
-def _build_daily_schedule(day: str, now: float, rng: random.Random | None = None) -> dict:
+def _build_daily_schedule(day: str, now: float, rng: random.Random | None = None, bag: list | None = None) -> dict:
     """Pick today's games. Random games land on 5-minute marks inside the window, at least DAILY_GAME_GAP_MIN
     apart from each other and from the fixed game; the fixed game is added on top of the random count."""
     rng = rng or random
@@ -97,13 +97,22 @@ def _build_daily_schedule(day: str, now: float, rng: random.Random | None = None
         entries.append({"ts": fixed_ts, "fixed": True})
     entries.sort(key=lambda e: e["ts"])
     keys, prev = list(GAMBLIN_GAMES), None
+    bag = [k for k in (bag or []) if k in keys]                   # games still waiting for their turn (carried from day to day)
+    used: set[str] = set()                                        # games already on today's list
     games = []
     for e in entries:
-        kind = rng.choice([k for k in keys if k != prev] or keys)       # never the same game twice in a row
+        ready = [k for k in bag if k not in used]
+        if not ready:                                             # everyone had a turn: a new round (no repeat within the day)
+            bag += [k for k in keys if k not in bag]
+            ready = [k for k in bag if k not in used] or [k for k in keys if k != prev] or keys
+        kind = rng.choice(ready)
+        if kind in bag:
+            bag.remove(kind)
+        used.add(kind)
         prev = kind
         games.append({"id": f"{day}:{_games_hhmm(e['ts']).replace(':', '')}", "ts": e["ts"], "kind": kind,
                       "fixed": e["fixed"], "status": "pending"})
-    return {"day": day, "games": games, "created": int(now)}
+    return {"day": day, "games": games, "created": int(now), "bag": bag}
 
 
 def _daily_lines(only_pending: bool = False) -> list[str]:
@@ -311,6 +320,14 @@ LOTTERY_NOWIN_MAX = min(50, max(0, _env_int("LOTTERY_NOWIN_MAX_PERCENT", 15))) /
 LOTTERY_MIN_PLAYERS = max(1, _env_int("LOTTERY_MIN_PLAYERS", 2))
 
 
+LOTTERY_PITY_MAX = max(0, min(10, _env_int("LOTTERY_PITY_MAX", 3)))   # most bonus entries for a losing run (0 = off)
+
+
+def _lottery_pity(uid: int, bought: int) -> int:
+    """Free extra entries: one per draw lost in a row, never more than the tickets bought tonight or LOTTERY_PITY_MAX."""
+    return min((EXTRAS.buffs.get(uid) or {}).get("lp", 0), LOTTERY_PITY_MAX, bought)
+
+
 def _lottery_pot(day: str) -> int:
     return POINTS.tickets_sold(day) * LOTTERY_COST + POINTS.lottery["carry"]
 
@@ -336,9 +353,15 @@ def _lottery_embed(uid: int) -> discord.Embed:
     if EXTRAS.event_bonus("lottery"):
         e.add_field(name="🎉 Bonus event", value=f"**+{pfmt(EXTRAS.event_bonus('lottery'))}** is added to the pot at the draw", inline=False)
     e.add_field(name="🎫 Tickets sold", value=f"**{sold:,}** from {players} player{'s' if players != 1 else ''}")
-    chance = (mine / sold) * (1 - _lottery_nowin_chance(sold)) if sold else 0.0
+    bonus_mine = _lottery_pity(uid, mine)
+    entries = sold + sum(_lottery_pity(u, len(v)) for u, v in POINTS.tickets.get(day, {}).items())
+    chance = ((mine + bonus_mine) / entries) * (1 - _lottery_nowin_chance(sold)) if sold else 0.0
     e.add_field(name=f"Your tickets ({mine}/{LOTTERY_MAX_TICKETS})", inline=False,
-                value=(f"You hold **{mine}** — about **{chance * 100:.0f}%** to win tonight's pot." if mine else "You have none yet — grab one below!"))
+                value=(f"You hold **{mine}** — about **{chance * 100:.0f}%** to win tonight's pot." if mine else "You have none yet — grab one below!")
+                + (f"\n🍀 Includes **+{bonus_mine}** pity entr{'y' if bonus_mine == 1 else 'ies'}." if bonus_mine else ""))
+    if LOTTERY_PITY_MAX:
+        e.add_field(name="🍀 Pity entries", inline=False,
+                    value=f"Each draw you lose adds 1 free entry next time (max {LOTTERY_PITY_MAX}, never more than you buy). Winning resets it.")
     if players < LOTTERY_MIN_PLAYERS:
         e.add_field(name="Heads up", inline=False, value=f"It takes at least {LOTTERY_MIN_PLAYERS} players to run the draw. With fewer, everyone is refunded.")
     last = POINTS.lottery.get("last")
@@ -461,9 +484,10 @@ def _lottery_draw(day: str, rng: random.Random | None = None) -> dict | None:
             carry = pot
             result = dict(base, kind="nowin", pot=pot, carry=carry, ghosts=ghosts)
         else:
-            pick = rng.randrange(total)                                    # one real ticket, every ticket equally likely
+            weights = {u: n + _lottery_pity(u, n) for u, n in tickets.items()}
+            pick = rng.randrange(sum(weights.values()))                    # one entry, every entry equally likely
             winner = 0
-            for uid, n in sorted(tickets.items()):
+            for uid, n in sorted(weights.items()):
                 if pick < n:
                     winner = uid
                     break
@@ -473,6 +497,11 @@ def _lottery_draw(day: str, rng: random.Random | None = None) -> dict | None:
             EXTRAS.econ_add("in", "bonus", bonus)                           # what a bonus event added tonight
             carry = LOTTERY_SEED
             result = dict(base, kind="win", pot=pot, carry=carry, winner=winner, winner_tickets=tickets[winner], ghosts=ghosts)
+    if result["kind"] != "refund" and EXTRAS.ready:                        # (never write over records that have not loaded) pity: losers gain one, the winner starts over
+        for uid in tickets:
+            lost = 0 if uid == result["winner"] else min(LOTTERY_PITY_MAX, buff_rec(uid)["lp"] + 1)
+            buff_rec(uid)["lp"] = lost
+            buff_changed(uid)
     POINTS.finish_lottery(day, carry, result)
     POINTS.tickets.pop(day, None)
     return result

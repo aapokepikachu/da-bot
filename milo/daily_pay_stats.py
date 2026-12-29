@@ -105,6 +105,12 @@ def _chores_text(uid: int, just_did: str) -> str | None:
 async def _send_chores(interaction: discord.Interaction, just_did: str) -> None:
     """Send the nudge as a private follow-up. It is only a reminder, so a failure here never matters."""
     uid = interaction.user.id
+    news = EXTRAS.quest_news_text(uid)
+    if news:
+        try:
+            await interaction.followup.send(news, ephemeral=True)
+        except discord.HTTPException:
+            pass
     day = _day_info()[0]
     for old in [d for d in _CHORES_SEEN if d != day]:
         del _CHORES_SEEN[old]

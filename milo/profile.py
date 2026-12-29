@@ -257,6 +257,8 @@ INSPECT_DESIGNS: dict[str, dict] = {
                          "divider": "━━━━━━━━━━━━━━━━━━", "feat": "earned", "av": "large", "footer": "Built one yarn at a time"},
     "card_christmas": {"layout": "quote", "color": (196, 30, 58), "title": "🎄  {name}", "head": "## 🎄 Winter Wonderland ❄️", "mark": "❄️",
                        "divider": "❄️ · · · 🎄 · · · ❄️", "feat": "streak", "footer": "Merry Christmas from Milo"},
+    "card_newyear": {"layout": "quote", "color": (255, 200, 60), "title": "🎆  {name}", "head": "## 🥂 Midnight Gala 🎆", "mark": "✦",
+                     "divider": "✦ · · · 🎇 · · · ✦", "feat": "streak", "footer": "Happy New Year from Milo"},
     "card_jackpot_hunter": {"layout": "quote", "color": (150, 80, 255), "title": "🎰  {name}", "head": "## 🎰 7️⃣ 7️⃣ 7️⃣ 🎰", "mark": "💎",
                             "divider": "💎 ─────────── 💎", "feat": "bestwin", "footer": "Hunting the next 777"},
 }

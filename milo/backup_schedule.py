@@ -148,7 +148,7 @@ def _validate_extras(raw) -> dict:
         out["limited"] = {str(i): e for i, v in b.items() if str(i) in CATALOG and (e := ExtraData._clean_limited(v))}
     if (b := block("daily_games")) is not None:
         games = [g for g in b.get("games", []) if isinstance(g, dict) and g.get("kind") in GAMBLIN_GAMES and isinstance(g.get("ts"), int)][:20]
-        out["daily_games"] = {"day": str(b.get("day", ""))[:10], "games": games, "created": int(b.get("created") or 0)} if _DAY_RE.match(str(b.get("day", ""))) else {}
+        out["daily_games"] = {"day": str(b.get("day", ""))[:10], "games": games, "created": int(b.get("created") or 0), "bag": [k for k in (b.get("bag") or []) if k in GAMBLIN_GAMES][:20]} if _DAY_RE.match(str(b.get("day", ""))) else {}
     if (b := block("season")) is not None:
         base = b.get("baseline")
         if not isinstance(base, dict) or len(base) > 50_000:
@@ -185,6 +185,8 @@ def _validate_extras(raw) -> dict:
                            "event": _clean_surprise(b.get("event")) if b.get("event") else None}
     if (b := block("quests")) is not None:
         out["quests"] = {str(u): r for u, v in b.items() if str(u).isdigit() and (r := _clean_quest_record(v))}
+    if (b := block("buffs", limit=5_000)) is not None:
+        out["buffs"] = {str(u): r for u, v in b.items() if str(u).isdigit() and (r := _clean_buff(v))}
     if (b := block("econ", limit=5_000)) is not None:
         econ = {}
         for f, v in b.items():

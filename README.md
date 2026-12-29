@@ -1510,3 +1510,25 @@ Someone schedules a **private voice meeting** with a password. Milo does not cre
 - **Weekly economy report:** every new ISO week Milo posts last week's ledger (created/removed by category) to the log channel (managers only). The first run after deploying only remembers the week. It is the same report as `?economy`, over the 7 full days before today.
 - **Backup / restore:** backups say which Milo version made them; the `?restore` confirmation says how many players are new, changed, the same, or only in the current data; everything added since v7.3 (game tokens, hosted games, meetings, surprise, scheduled bonuses, the weekly-report marker) is in the file and restored by the same rules.
 - **Meeting extras:** 5 minutes before the end Milo posts a notice in the announcement channel and DMs the host with an **Extend 30 min** button; the host (or a manager) can extend twice, only if the room is free for that time; `/meet` also has an Extend button.
+
+## 37. Potions, automatic quests, lottery pity, New Year set (v8.0)
+
+**Potions** (`/shop` → Buffs, `/potions`, or **🧪 Use potion** under a game join). Gamblin only. One active at a time, none while your bet is waiting, at most 5 of each. Games' draws are shared and never change; potions act when your bet settles. Potion bonuses change the balance only (no leaderboard, no game stats). Pushes use nothing. Prices suit `GAMBLIN_MAX_BET=100`; review them if you raise it.
+
+| Potion | Price | Effect |
+|---|---|---|
+| 🍀 Lucky Paw | 30 | Next bet: if lost, 20% chance of a full refund |
+| 💰 Golden Tonic | 40 | Next bet: if won, +30% profit (max 500) |
+| 🛡️ Safety Net | 45 | Next lost bet returns 40% |
+| ⏳ Lucky Hour | 90 | 1 hour: each lost bet has an 8% refund chance |
+| 🌟 Golden Hour | 90 | 1 hour: +10% profit on wins |
+
+**Quests** are paid as soon as they are finished (`QUEST_AUTO_CLAIM=off` restores the Claim button). Players are told after `/slots`, `/daily`, `/lottery`, in `/quest`, or when a game ends.
+
+**Lottery pity** (`LOTTERY_PITY_MAX`, default 3, 0 = off): each draw you enter and lose (including an empty-ticket night) adds one free entry next time, never more than the tickets you buy that night. Winning resets it. Free entries add nothing to the pot.
+
+**Daily games**: no repeat within a day, and every game gets a turn before any game comes round again (kept from day to day; a skipped game still counts as its turn).
+
+**New Year set**: `?limitedshop season newyear <start> <end>` lists all seven designs. For codes: `?addredeem CODE card_newyear,tag_newyear`.
+
+Data: Redis hash `milo:buffs` (potions and pity), included in `?backup`. A restore only adds potion records for players who have none.

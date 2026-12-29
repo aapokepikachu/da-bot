@@ -76,6 +76,12 @@ CATALOG: dict[str, dict] = {
     "card_yarn_tycoon": {"cat": "inspect", "name": "Yarn Tycoon", "price": 15_000, "listed": True, "blurb": "A gold balance sheet with a big portrait."},
     "card_jackpot_hunter": {"cat": "inspect", "name": "Jackpot Hunter", "price": 20_000, "listed": True, "blurb": "A neon 777 scoreboard for jackpot chasers."},
     "card_christmas": {"cat": "inspect", "name": "Winter Wonderland", "price": None, "listed": False, "season": "Christmas", "blurb": "Snow, red and green, and a Christmas tree on top."},
+    # --- New Year set ("sale" = the price ?limitedshop season uses) ---
+    "quick_newyear": {"cat": "quick", "name": "Midnight Countdown", "price": None, "listed": False, "season": "New Year", "blurb": "Every spin counted down, fireworks on wins."},
+    "win_newyear": {"cat": "win", "name": "Fireworks Finale", "price": None, "listed": False, "season": "New Year", "blurb": "The midnight show is for the winner."},
+    "jp777_newyear": {"cat": "jackpot", "name": "Midnight 777", "price": None, "listed": False, "season": "New Year", "blurb": "Ring in the year with a triple seven."},
+    "card_newyear": {"cat": "inspect", "name": "Midnight Gala", "price": None, "listed": False, "season": "New Year", "blurb": "Gold confetti on a midnight card."},
+    "tag_newyear": {"cat": "tag", "name": "Class of 2027", "price": None, "listed": False, "season": "New Year", "emoji": "🎆", "blurb": "You were here when 2027 began."},
     # --- player tags (redeem-only; ?newplayertag makes one-off custom tags, see custom_tag_id) ---
     "tag_zealous": {"cat": "tag", "name": "Zealous", "price": None, "listed": False, "emoji": "❤️‍🔥", "blurb": "A fiery badge for the truly devoted."},
     # --- player tags (sold; deliberately very expensive) ---
@@ -111,6 +117,11 @@ def item_label(item_id: str) -> str:
     if it is None:
         return item_id
     return f"{item_name(item_id)} — {SHOP_CATEGORIES[it['cat']][1]}"
+
+
+for _id, _sale in (("slots_newyear", 2500), ("quick_newyear", 2500), ("daily_newyear", 2000), ("win_newyear", 3000),
+                   ("jp777_newyear", 2500), ("card_newyear", 1500), ("tag_newyear", 4000)):
+    CATALOG[_id]["sale"] = _sale
 
 
 SHOP_PRICE_PERCENT = _env_int("SHOP_PRICE_PERCENT", 100)

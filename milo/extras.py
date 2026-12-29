@@ -23,6 +23,7 @@ EXTRA_KEY_DAILYG = "milo:gamblin:daily"
 EXTRA_KEY_SEASON = "milo:season:state"
 EXTRA_KEY_SEASON_HIST = "milo:season:history"
 EXTRA_KEY_COLOR = "milo:profile:color"        # HASH user id -> colour key from PROFILE_COLORS; absent = default blurple
+EXTRA_KEY_BUFFS = "milo:buffs"                # HASH user id -> JSON {"inv","on","until","lp"} (potions and lottery pity)
 EXTRA_KEY_PACKS = "milo:slots:packs"          # STRING JSON {"day": "YYYY-MM-DD", "bought": {user id: bonus spins bought today}}
 EXTRA_KEY_FAV = "milo:profile:fav"            # HASH user id -> game kind (slots / bj / duck / roulette); absent = auto (most played)
 EXTRA_KEY_ECON = "milo:economy"               # HASH "a|<in/out>|<cat>" = all-time total, "d|<day>|<in/out>|<cat>" = that day (last ~15 days), "since" = first tracked
@@ -120,6 +121,9 @@ class ExtraData:
         self._econ_since_new = False
         self.quests: dict[int, dict] = {}                # user id -> quest progress (see quest_progress)
         self._quest_dirty: set[int] = set()
+        self.quest_news: dict[int, list] = {}            # auto-claimed quests not told to the player yet: user id -> [(points, line)]
+        self.buffs: dict[int, dict] = {}                 # potions and the lottery pity counter (see buffs.py)
+        self._buff_dirty: set[int] = set()
         self.drops: dict[str, dict] = {}                 # running Present Drops: id -> {"g","ch","msg","amt","end","theme","text","by"}
         self.drop_claimed: dict[str, set[int]] = {}      # drop id -> user ids that grabbed it
         self._drop_lock = asyncio.Lock()
@@ -261,6 +265,7 @@ class ExtraData:
         await self._load_host(store)
         await self._load_meetings(store)
         await self._load_econ_and_quests(store)
+        await self._load_buffs(store)
         self.ready = True
 
     async def _load_econ_and_quests(self, store) -> None:
@@ -415,6 +420,27 @@ class ExtraData:
                 if cur < q["goal"]:
                     prog[q["id"]] = min(q["goal"], cur + n)
                     self._quest_dirty.add(uid)
+        if rec is not None and QUEST_AUTO_CLAIM and self.ready and POINTS.ready and not frozen_block(uid):
+            total, lines = self._quest_pay(uid)
+            if total:
+                self.quest_news.setdefault(uid, []).extend([(total, line) if i == 0 else (0, line) for i, line in enumerate(lines)])
+                if len(rec.get("wc") or []) >= HOST_TOKEN_QUEST_NEED:
+                    self._spawn_token_bonus(uid)
+
+    def _spawn_token_bonus(self, uid: int) -> None:
+        try:
+            task = asyncio.get_running_loop().create_task(self.tok_quest_bonus(uid))
+        except RuntimeError:
+            return
+        _background_tasks.add(task)
+        task.add_done_callback(_background_tasks.discard)
+
+    def quest_news_text(self, uid: int) -> str:
+        """Tell (once) what was paid automatically."""
+        news = self.quest_news.pop(uid, [])
+        if not news:
+            return ""
+        return f"📜 **Quests done: +{pfmt(sum(n for n, _ in news))}**, paid automatically\n" + "\n".join(line for _, line in news)[:1500]
 
     def quest_status(self, uid: int) -> dict:
         """Everything /quest shows: for each scope the quests with progress, claimed flags and the all-done bonus."""
@@ -431,6 +457,16 @@ class ExtraData:
     async def quest_claim(self, uid: int) -> tuple[int, list[str]]:
         """Pay every finished, unclaimed quest (and the all-done bonus of a scope). The check and the payment have no awaits
         in between, so a double press can't pay twice. Returns (points, lines)."""
+        rec = self._quest_rec(uid, _day_info()[0])
+        total, lines = self._quest_pay(uid)
+        if total:
+            await self._save_quest(uid)
+        if len(rec.get("wc") or []) >= HOST_TOKEN_QUEST_NEED and await self.tok_quest_bonus(uid):       # claimed enough weekly quests: one more token
+            lines.append(f"{HOST_TOKEN_EMOJI} **+1 {HOST_TOKEN_NAME}** — host your own game with `/host`!")
+        return total, lines
+
+    def _quest_pay(self, uid: int) -> tuple[int, list[str]]:
+        """Mark and pay everything that is ready. No awaits."""
         day = _day_info()[0]
         rec = self._quest_rec(uid, day)
         total, lines = 0, []
@@ -449,9 +485,6 @@ class ExtraData:
             POINTS.add_balance(uid, total)
             self.econ_add("in", "quests", total)
             self._quest_dirty.add(uid)
-            await self._save_quest(uid)
-        if len(rec.get("wc") or []) >= HOST_TOKEN_QUEST_NEED and await self.tok_quest_bonus(uid):       # claimed enough weekly quests: one more token
-            lines.append(f"{HOST_TOKEN_EMOJI} **+1 {HOST_TOKEN_NAME}** — host your own game with `/host`!")
         return total, lines
 
     async def _load_bonus_events(self, store) -> None:
@@ -502,6 +535,7 @@ class ExtraData:
             "surprise": {"givers": {str(u): dict(v) for u, v in self.sg_givers.items()}, "event": json.loads(json.dumps(self.surprise)) if self.surprise else None},
             "quests": {str(u): json.loads(json.dumps(r)) for u, r in self.quests.items()},
             "econ": dict(self.econ),
+            "buffs": {str(u): json.loads(json.dumps(r)) for u, r in self.buffs.items()},
         }
 
     async def restore_data(self, data: dict) -> dict[str, int]:
@@ -594,6 +628,11 @@ class ExtraData:
                 self.surprise = ev
                 cmds.append(["HSET", EXTRA_KEY_SURPRISE, "event", json.dumps(ev, separators=(",", ":"))])
                 counts["surprise event"] = 1
+            for uid_s, rec in (data.get("buffs") or {}).items():                                         # only players with no record now: a used potion never comes back
+                if int(uid_s) not in self.buffs:
+                    self.buffs[int(uid_s)] = rec
+                    cmds.append(["HSET", EXTRA_KEY_BUFFS, uid_s, json.dumps(rec, separators=(",", ":"))])
+                    counts["potion records"] = counts.get("potion records", 0) + 1
             for field_name, value in (data.get("econ") or {}).items():
                 new = max(self.econ.get(field_name, 0), value)
                 if new != self.econ.get(field_name, 0) or field_name not in self.econ:
@@ -972,6 +1011,29 @@ class ExtraData:
         for key, value in list(self._dirty.items()):
             await self.save_key(key, value)
         await self._flush_econ_and_quests()
+        await self._flush_buffs()
+
+    async def _load_buffs(self, store) -> None:
+        loaded = {}
+        for uid, raw in _flat_pairs(await store._cmd("HGETALL", EXTRA_KEY_BUFFS)):
+            if str(uid).isdigit() and (rec := _clean_buff(raw)) is not None:
+                loaded[int(uid)] = rec
+        loaded.update({u: r for u, r in self.buffs.items() if u in self._buff_dirty})
+        self.buffs = loaded
+
+    async def _flush_buffs(self) -> None:
+        store = self.store
+        if store is None:
+            return
+        for uid in list(self._buff_dirty):
+            value = json.dumps(self.buffs[uid], separators=(",", ":"))
+            try:
+                await store._cmd("HSET", EXTRA_KEY_BUFFS, str(uid), value)
+            except StoreError as exc:
+                logger.warning("Couldn't save potions of %s (retried at the next save): %s", uid, exc)
+                continue
+            if json.dumps(self.buffs[uid], separators=(",", ":")) == value:
+                self._buff_dirty.discard(uid)
 
     async def _refresh_codes(self) -> None:
         store = self.store
@@ -1238,7 +1300,7 @@ class ExtraData:
             today = _games_day()
             if self.daily.get("day") == today:
                 return True
-            self.daily = _build_daily_schedule(today, time.time())
+            self.daily = _build_daily_schedule(today, time.time(), bag=self.daily.get("bag"))
             await self.save_key(EXTRA_KEY_DAILYG, json.dumps(self.daily, separators=(",", ":")))
             logger.info("Daily Gamblin schedule for %s: %s", today,
                         ", ".join(f"{_games_hhmm(g['ts'])} {g['kind']}" for g in self.daily["games"]) or "(none left today)")
@@ -1357,6 +1419,10 @@ def _render_batch(style: str, spins: list[dict], result: str, footer: str,
         rows = _clip_lines([f"{'🎁' if sp['payout'] else '🎄'} `{sp['n']:>2}` {' '.join(sp['reels'])}"
                             + (f" ❄️ **+{sp['payout']}**" if sp["payout"] else "") + _spin_mark(sp) for sp in spins], 3600)
         e = discord.Embed(title=f"🎁 Wrapping Paper — {span if multi else f'{n} spins'}", description="\n".join(rows), color=_rgb(200, 30, 45))
+    elif style == "quick_newyear":
+        rows = _clip_lines([f"{'🎆' if sp['payout'] else '🕛'} `{sp['n']:>2}` {' '.join(sp['reels'])}"
+                            + (f" ✨ **+{sp['payout']}**" if sp["payout"] else "") + _spin_mark(sp) for sp in spins], 3600)
+        e = discord.Embed(title=f"🎇 Midnight Countdown — {span if multi else f'{n} spins'}", description="\n".join(rows), color=_rgb(40, 50, 120))
     elif style == "quick_galaxy":
         cells = [(f"✨[{''.join(sp['reels'])}]✨" if sp["payout"] else f"[{''.join(sp['reels'])}]") + ("🍀" if sp["pity"] == "soft" else "🎯" if sp["pity"] == "jackpot" else "")
                  for sp in spins]
@@ -1470,6 +1536,11 @@ def _render_win_card(style: str, uid: int, game: str, net: int, best_win: int, r
                           description=f"`❄ ✦ ❄ ✦ ❄ ✦ ❄ ✦ ❄ ✦ ❄`\n🛷 Santa's sleigh stopped at {who} after **{game}**\n\n## +{pfmt(net)}\n`✦ ❄ ✦ ❄ ✦ ❄ ✦ ❄ ✦ ❄ ✦`")
         stats(e)
         e.set_footer(text="Merry Christmas from Milo 🎄")
+    elif style == "win_newyear":
+        e = discord.Embed(title="🎇  F I R E W O R K S   F I N A L E  🎇", color=_rgb(255, 200, 60),
+                          description=f"`✦ ˚ 2 0 2 7 ˚ ✦ ˚ 2 0 2 7 ˚ ✦`\n🥂 {who} closed **{game}** with a bang\n\n## +{pfmt(net)}\n`˚ ✦ ˚ ✦ ˚ ✦ ˚ ✦ ˚ ✦ ˚ ✦ ˚`")
+        stats(e)
+        e.set_footer(text="Happy New Year from Milo 🎆")
     elif style == "win_legend":
         e = discord.Embed(title="✨  LEGENDARY WIN  ✨", color=_rgb(212, 175, 55),
                           description=f"```\n   ♛   L E G E N D   ♛\n```\n> {who} conquered **{game}**\n> \n> ## +{pfmt(net)}")
@@ -1500,6 +1571,9 @@ def _render_jackpot(style: str, uid: int, payout: int, pity: str) -> tuple[str |
     elif style == "jp777_christmas":
         e = discord.Embed(title="🎄  HO HO 777  🎄", color=_rgb(0, 140, 70),
                           description=f"{who} found the best present under the tree\n```\n🎁 7️⃣ 🎁 7️⃣ 🎁 7️⃣ 🎁\n```\n## +{pfmt(payout)}\n*Santa checked his list twice.* 🎅{note}")
+    elif style == "jp777_newyear":
+        e = discord.Embed(title="🕛  MIDNIGHT 777  🕛", color=_rgb(255, 200, 60),
+                          description=f"{who} struck twelve\n```\n✦ 7️⃣ ✦ 7️⃣ ✦ 7️⃣ ✦\n```\n## +{pfmt(payout)}\n*3… 2… 1… Happy New Year!* 🎆{note}")
     elif style == "jp777_cosmic":
         e = discord.Embed(title="✦  SUPERNOVA  ✦", color=_rgb(150, 80, 255),
                           description=f"`· ˚ ✦ · ⋆ · ✧ · ˚ ✦ ·`\n{who} hit **7️⃣7️⃣7️⃣** and a star exploded\n## +{pfmt(payout)}\n`· ✧ ˚ · ⋆ ✦ · ˚ · ✧ ·`\n*Milo watches from the nebula.*{note}")
@@ -1590,9 +1664,10 @@ def _shop_home_embed(uid: int) -> discord.Embed:
         name = _CAT_NONE_LABEL[cat] if eq == "classic" else CATALOG[eq]["name"]
         mine = sum(1 for i in owned if CATALOG[i]["cat"] == cat)
         e.add_field(name=f"{emoji} {label}", inline=False, value=f"{blurb}\nEquipped: **{name}** · you own {mine}")
+    e.add_field(name="🧪 Buffs", inline=False, value="Potions for Gamblin games: lucky refunds and bigger wins.")
     free, paid = EXTRAS.tok_counts(uid)
     e.add_field(name="🧰 Misc", inline=False, value=f"{HOST_TOKEN_EMOJI} {HOST_TOKEN_NAME} — host your own Gamblin game · {pamt(HOST_TOKEN_PRICE)}\nYou have {free} free + {paid} bought")
-    e.set_footer(text="Designs are cosmetic only — they never change odds or payouts.")
+    e.set_footer(text="Designs are cosmetic only. Potions are under Buffs.")
     return e
 
 
@@ -1647,9 +1722,16 @@ class ShopHomeView(discord.ui.View):
             b = discord.ui.Button(label=label[:40], emoji=emoji, style=discord.ButtonStyle.primary)
             b.callback = self._open(cat)
             self.add_item(b)
+        buffs = discord.ui.Button(label="Buffs", emoji="🧪", style=discord.ButtonStyle.success)
+        buffs.callback = self._buffs
+        self.add_item(buffs)
         misc = discord.ui.Button(label="Misc", emoji="🧰", style=discord.ButtonStyle.primary)
         misc.callback = self._misc
         self.add_item(misc)
+
+    async def _buffs(self, interaction: discord.Interaction) -> None:
+        view = PotionView(self.owner_id)
+        await interaction.response.edit_message(embed=view.current_embed(), view=view)
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         if interaction.user.id != self.owner_id:

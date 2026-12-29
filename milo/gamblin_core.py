@@ -186,6 +186,7 @@ class GamblinSession:
         self.task: asyncio.Task | None = None
         self.shutting_down = False
         self.aborted = False
+        self.potion_notes: list[str] = []
 
     # ---- small helpers ---------------------------------------------------
     async def _send(self, **kw):
@@ -214,7 +215,23 @@ class GamblinSession:
         POINTS.apply_gamble(p.uid, delta)
         p.net += delta
         p.round_net += delta
+        extra, note = potion_on_settle(p.uid, stake, payout)      # a potion bonus moves the balance only: not profit, not leaderboard
+        if extra:
+            POINTS.add_balance(p.uid, extra)
+            EXTRAS.econ_add("in", "potions", extra)
+            self.potion_notes.append(note)
         return delta
+
+    async def _post_notes(self) -> None:
+        """Potion bonuses and auto-claimed quests of the people at this table."""
+        lines, self.potion_notes = self.potion_notes, []
+        for uid in self.players:
+            got = sum(n for n, _ in EXTRAS.quest_news.get(uid, []))
+            if got and self.phase == "ending":
+                lines.append(f"📜 <@{uid}> quests done: **+{got:,}** paid automatically")
+                EXTRAS.quest_news.pop(uid, None)
+        if lines:
+            await self._send(content="\n".join(lines)[:2000])
 
     # ---- the whole show ----------------------------------------------------
     async def run(self) -> None:
@@ -226,6 +243,7 @@ class GamblinSession:
             else:
                 for r in range(1, self.total_rounds + 1):
                     await self._play_round(r)
+                    await self._post_notes()
                     if getattr(self, "stop_early", False):
                         break
                     if r < self.total_rounds:
@@ -260,6 +278,7 @@ class GamblinSession:
                 logger.exception("%s end-of-session hook failed", self.NAME)
             if GAMBLIN is self:
                 GAMBLIN = None
+        await self._post_notes()
         if self.players:
             lines = [f"<@{p.uid}> {p.net:+,}" for p in sorted(self.players.values(), key=lambda q: -q.net)]
             await log_event(
@@ -291,7 +310,7 @@ class GamblinSession:
         end_ts = int(time.time()) + GAMBLIN_LOBBY_SECONDS
         embed = self._lobby_embed(end_ts)
         self.lobby_msg = await self._send(
-            content="@everyone", embed=embed, view=_gview(_gb(f"Join {self.NAME}", self.JOIN_ID, "green")),
+            content="@everyone", embed=embed, view=_gview(_gb(f"Join {self.NAME}", self.JOIN_ID, "green"), _potion_button()),
             allowed_mentions=discord.AllowedMentions(everyone=True),
         )
         if self.lobby_msg is None:
@@ -595,7 +614,7 @@ async def handle_gamblin_click(interaction: discord.Interaction, custom_id: str)
             g.players[uid] = GPlayer(uid)
             await interaction.response.send_message(
                 f"🎰 <@{uid}> is participating! ({len(g.players)} in)",
-                allowed_mentions=discord.AllowedMentions(everyone=False, roles=False, users=True),
+                view=_gview(_potion_button()), allowed_mentions=discord.AllowedMentions(everyone=False, roles=False, users=True),
             )
         return
 

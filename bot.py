@@ -61,7 +61,7 @@ load_dotenv()
 # (so every function sees every other one, exactly like when it was a single file, and tests can patch `bot.<name>`).
 # Run the checks with `python tools/lint.py` (it joins the parts and runs pyflakes) and `python -m pytest tests -q`.
 # ---------------------------------------------------------------------------
-PARTS = ("core", "ui_common", "basic_commands", "points", "text_commands", "gamblin_core", "games", "daily_pay_stats", "backup_schedule", "daily_schedule", "catalog_shop", "extras", "economy_quests", "events", "profile", "manager", "host", "meetings", "surprise", "lifecycle",)
+PARTS = ("core", "ui_common", "basic_commands", "points", "text_commands", "gamblin_core", "games", "daily_pay_stats", "backup_schedule", "daily_schedule", "catalog_shop", "extras", "economy_quests", "buffs", "events", "profile", "manager", "host", "meetings", "surprise", "lifecycle",)
 SOURCE_FILES = [Path(__file__).resolve()] + [Path(__file__).resolve().parent / "milo" / f"{name}.py" for name in PARTS]
 
 

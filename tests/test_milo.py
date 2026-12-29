@@ -72,6 +72,7 @@ def fresh(monkeypatch):
     bot.POINTS.lottery = {"carry": bot.LOTTERY_SEED, "drawn": "", "last": None}
     monkeypatch.setattr(bot, "SLOTS_COOLDOWN_SECONDS", 0)
     bot.EXTRAS = bot.ExtraData()
+    monkeypatch.setattr(bot, "QUEST_AUTO_CLAIM", False)          # older tests press Claim; the auto-claim tests switch it on
     bot._drop_tasks.clear(); bot._bonus_tasks.clear(); bot._sg_tasks.clear()
     bot.EXTRAS.ready = True
     monkeypatch.setattr(bot, "GAMBLIN", None)
@@ -810,7 +811,7 @@ def test_points_flush_also_saves_queued_extras(fresh, monkeypatch):
 def test_every_shop_screen_works_end_to_end(fresh):
     uid = 95; bot.POINTS.balance[uid] = 500_000; u = member(uid)
     i = interaction(u); run(bot.shop_slash.callback(i)); home = i.response.send_message.call_args.kwargs["view"]
-    assert len(home.children) == len(bot.SHOP_CATEGORIES) + 1 and len(i.response.send_message.call_args.kwargs["embed"].fields) == len(bot.SHOP_CATEGORIES) + 1      # + the Misc screen
+    assert len(home.children) == len(bot.SHOP_CATEGORIES) + 2 and len(i.response.send_message.call_args.kwargs["embed"].fields) == len(bot.SHOP_CATEGORIES) + 2      # + Buffs and Misc
     for cat in bot.SHOP_CATEGORIES:
         ii = interaction(u); run(home._open(cat)(ii)); view = ii.response.edit_message.call_args.kwargs["view"]
         embed = ii.response.edit_message.call_args.kwargs["embed"]
@@ -919,7 +920,8 @@ def test_lottery_draw_always_pays_exactly_one_ticket_holder_the_whole_pot():
         assert bot.POINTS.lottery["drawn"] == day and day not in bot.POINTS.tickets
 
 
-def test_lottery_odds_are_proportional_and_nowin_is_rare():
+def test_lottery_odds_are_proportional_and_nowin_is_rare(monkeypatch):
+    monkeypatch.setattr(bot, "LOTTERY_PITY_MAX", 0)                  # the plain raffle; pity has its own tests
     day = today(); wins = {1: 0, 2: 0}; nowin = 0; N = 6000
     for seed in range(N):
         bot.POINTS.tickets.clear(); bot.POINTS.balance.clear(); bot.POINTS.lottery.update(drawn="", carry=0)
@@ -4049,3 +4051,100 @@ def test_the_shared_screen_base_pages_people_and_sets_one_thing(fresh, monkeypat
     run(wz_btn(v, "Clear").callback(interaction(member(7)))); assert v.selected == set()
     assert run(v.interaction_check(interaction(member(7)))) is True and run(v.interaction_check(interaction(member(8)))) is False
     c = interaction(member(7)); run(v._cancel(c)); assert c.response.edit_message.call_args.kwargs["content"] == "bye" and v.done
+
+
+# ---- v8.0 ------------------------------------------------------------------------------------
+def test_potion_buy_use_limits_and_one_at_a_time(fresh):
+    bot.POINTS.balance[1] = 100
+    assert bot.potion_use(1, "paw")                                     # none owned yet
+    assert bot.potion_buy(1, "paw") is None and bot.POINTS.points(1) == 70
+    assert bot.potion_buy(1, "gold")                                    # 90 > 70
+    assert bot.potion_use(1, "paw") is None and bot.buff_active(1) == "paw"
+    bot.potion_buy(1, "tonic")
+    assert "One potion" in bot.potion_use(1, "tonic")
+    assert bot.EXTRAS.econ_sum("out", "potions") == 70
+
+
+def test_potion_settle_rules(fresh, monkeypatch):
+    monkeypatch.setattr(bot.random, "random", lambda: 0.0)
+    def on(pid):
+        bot.buff_rec(1).update(on=pid, until=int(bot.time.time()) + 100)
+    on("paw");   assert bot.potion_on_settle(1, 100, 0)[0] == 100 and bot.buff_active(1) == ""
+    on("tonic"); assert bot.potion_on_settle(1, 100, 100)[0] == 0 and bot.buff_active(1) == "tonic"   # a push uses nothing
+    assert bot.potion_on_settle(1, 100, 300)[0] == 60 and bot.buff_active(1) == ""
+    on("tonic"); assert bot.potion_on_settle(1, 100, 50_000)[0] == bot.POTION_BONUS_CAP
+    on("net");   assert bot.potion_on_settle(1, 100, 200)[0] == 0 and bot.buff_active(1) == "net"
+    assert bot.potion_on_settle(1, 100, 0)[0] == 40 and bot.buff_active(1) == ""
+    on("hour");  assert bot.potion_on_settle(1, 100, 0)[0] == 100 and bot.buff_active(1) == "hour"
+    on("gold");  assert bot.potion_on_settle(1, 100, 300)[0] == 20
+    bot.buff_rec(1)["until"] = 1
+    assert bot.buff_active(1) == ""
+
+
+def test_potion_pays_through_a_real_settle_and_blocks_drinking_mid_bet(fresh, monkeypatch):
+    g = bot.GamblinSession(MagicMock(), 0)
+    g.players[1] = p = bot.GPlayer(1, pending=50)
+    monkeypatch.setattr(bot, "GAMBLIN", g)
+    bot.POINTS.balance[1] = 1000
+    bot.buff_rec(1)["inv"] = {"net": 1}
+    assert "waiting" in bot.potion_use(1, "net")
+    p.pending = 0
+    assert bot.potion_use(1, "net") is None
+    p.pending = 50
+    assert g._settle(p, 50, 0) == -50 and p.net == -50                  # game stats stay the real result
+    assert bot.POINTS.points(1) == 1000 - 50 + 20 and len(g.potion_notes) == 1
+
+
+def test_potions_survive_save_reload_and_backup(fresh):
+    bot.POINTS.balance[1] = 100
+    bot.potion_buy(1, "paw")
+    run(bot.EXTRAS.flush())
+    assert "1" in fresh.h[bot.EXTRA_KEY_BUFFS]
+    data = bot._validate_extras(bot.EXTRAS.backup_data())
+    assert data["buffs"]["1"]["inv"] == {"paw": 1}
+
+
+def test_quests_are_paid_automatically_once(fresh, monkeypatch):
+    monkeypatch.setattr(bot, "QUEST_AUTO_CLAIM", True)
+    monkeypatch.setattr(bot.POINTS, "ready", True)
+    bot.EXTRAS.quest_progress(1, "ticket")
+    paid = bot.POINTS.points(1)
+    assert paid > 0 and "paid automatically" in bot.EXTRAS.quest_news_text(1)
+    bot.EXTRAS.quest_progress(1, "ticket")
+    assert run(bot.EXTRAS.quest_claim(1))[0] == 0 and bot.POINTS.points(1) == paid
+
+
+def test_daily_schedule_gives_every_game_a_turn(fresh):
+    bag, seen = [], []
+    for n in range(1, 15):
+        day = bot._build_daily_schedule(f"2027-01-{n:02d}", 0, bot.random.Random(n), bag=bag)
+        kinds = [g["kind"] for g in day["games"]]
+        assert len(set(kinds)) == len(kinds)                            # no repeat within a day
+        bag, seen = day["bag"], seen + kinds
+    for i in range(0, len(seen) - 6, 7):
+        assert set(seen[i:i + 7]) == set(bot.GAMBLIN_GAMES)             # every 7 games in a row = all of them
+
+
+def test_lottery_pity_builds_resets_and_never_beats_tickets_bought(fresh, monkeypatch):
+    monkeypatch.setattr(bot, "LOTTERY_PITY_MAX", 3)
+    bot.buff_rec(1)["lp"] = 3
+    assert bot._lottery_pity(1, 1) == 1 and bot._lottery_pity(1, 5) == 3 and bot._lottery_pity(1, 0) == 0
+    for u in (1, 2):
+        bot.POINTS.balance[u] = 100
+    bot._lottery_buy(1, 1); bot._lottery_buy(2, 1)
+    rng = MagicMock()
+    rng.choice.return_value, rng.random.return_value, rng.randrange.return_value = 2, 0.99, 0
+    bot.POINTS.lottery["drawn"] = ""
+    r = bot._lottery_draw(bot._day_info()[0], rng)
+    assert r["winner"] == 1 and bot.buff_rec(1)["lp"] == 0 and bot.buff_rec(2)["lp"] == 1
+    rng.randrange.assert_called_with(3)                                 # 1+1 entries for player 1, 1 for player 2
+
+
+def test_season_listing_and_new_year_designs_render(fresh, monkeypatch):
+    for i, v in bot.CATALOG.items():
+        if v.get("sale"):
+            assert bot._shop_preview(1, i) is not None
+    m = mgr_msg("?limitedshop season newyear 2027-01-01 2027-01-07")
+    monkeypatch.setattr(bot.time, "time", lambda: 1798450000.0)
+    run(bot._handle_manager_command(m, "?limitedshop"))
+    assert {i for i, v in bot.CATALOG.items() if v.get("sale")} <= set(bot.EXTRAS.limited)

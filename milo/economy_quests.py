@@ -11,14 +11,16 @@ ECON_IN: dict[str, str] = {
     "slots": "🎰 Slots wins", "daily": "🎁 /daily rewards", "bonus": "🎉 Bonus events", "drops": "🎁 Present Drops", "codes": "🎟️ Redeem codes",
     "quests": "📜 Quests", "gamblin": "🎲 Gamblin wins", "lottery": "🎟️ Lottery prizes and refunds", "manager": "🛠️ Manager grants",
     "surprise": "🎅 Surprise find-the-giver bonus (paid by Milo)", "host": "🐾 Game host rewards (paid by Milo)",
+    "potions": "🧪 Potion bonuses",
 }
 ECON_OUT: dict[str, str] = {
     "shop": "🛍️ Shop", "packs": "🎰 Bonus spin packs", "fees": "💸 /pay fees (burned)", "insurance": "🛟 Streak insurance",
-    "lottery": "🎟️ Lottery tickets", "gamblin": "🎲 Gamblin losses", "manager": "🛠️ Manager removals", "slots": "🎰 Paid spin costs",
+    "lottery": "🎟️ Lottery tickets", "gamblin": "🎲 Gamblin losses", "manager": "🛠️ Manager removals", "slots": "🎰 Paid spin costs", "potions": "🧪 Potions",
 }
 ECON_KEEP_DAYS = 15                                    # per-day ledger entries older than this are deleted
 
 QUEST_REWARD_PERCENT = _env_int("QUEST_REWARD_PERCENT", 100)   # scales EVERY quest reward and bonus (50 = half, 200 = double)
+QUEST_AUTO_CLAIM = os.getenv("QUEST_AUTO_CLAIM", "on").strip().lower() not in ("off", "0", "no", "false")
 QUEST_DAILY_BONUS = 25                                 # extra for finishing every daily quest
 QUEST_WEEKLY_BONUS = 200                               # extra for finishing every weekly quest
 QUEST_GAME_REWARD = 20                                 # a quest "Play today's <game>"
@@ -155,7 +157,7 @@ def _quest_ready_points(status: dict) -> int:
 def _quest_embed(uid: int) -> discord.Embed:
     status = EXTRAS.quest_status(uid)
     e = discord.Embed(title="📜 Your quests", color=discord.Color.gold(),
-                      description=f"Finish quests, then press **Claim** to collect the {PTS_NAME}. Progress counts automatically.")
+                      description="Finished quests are **paid automatically**." if QUEST_AUTO_CLAIM else f"Finish quests, then press **Claim** to collect the {PTS_NAME}. Progress counts automatically.")
     titles = {"d": f"📅 Daily quests — new ones <t:{int(time.time()) + _day_info()[1]}:R>", "w": f"🗓️ Weekly quests — reset <t:{_next_week_ts()}:R>"}
     for scope in ("d", "w"):
         sc = status[scope]
@@ -226,5 +228,11 @@ async def quest_slash(interaction: discord.Interaction):
     if not (POINTS.ready and EXTRAS.ready):
         await interaction.response.send_message(_POINTS_UNAVAILABLE, ephemeral=True)
         return
-    await interaction.response.send_message(embed=_quest_embed(interaction.user.id), view=QuestView(interaction.user.id), ephemeral=True)
+    uid, extra = interaction.user.id, {}
+    if QUEST_AUTO_CLAIM and not frozen_block(uid):
+        await EXTRAS.quest_claim(uid)                      # anything that was ready before auto-claim
+        news = EXTRAS.quest_news_text(uid)
+        if news:
+            extra["content"] = news
+    await interaction.response.send_message(embed=_quest_embed(uid), view=QuestView(uid), ephemeral=True, **extra)
 

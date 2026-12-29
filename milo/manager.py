@@ -527,6 +527,7 @@ async def _handle_manager_command(message: discord.Message, word: str) -> bool:
         sub = parts[1].lower() if len(parts) > 1 else ""
         args = parts[2] if len(parts) > 2 else ""
         usage = ("`?limitedshop add <item_id> <price> <start> <end>` — e.g. `?limitedshop add slots_christmas 250 2026-12-01 2026-12-31`\n"
+                 "`?limitedshop season newyear <start> <end>` — list the whole New Year set at once\n"
                  "`?limitedshop price <item_id> <new_price>` · `?limitedshop time <item_id> <start> <end>` · "
                  "`?limitedshop remove <item_id>` · `?limitedshop list`\n"
                  f"Dates are `YYYY-MM-DD` or `YYYY-MM-DD HH:MM` (24h) in {LIMIT_RESET_TZ}; an end date with no time lasts to the end of that day.")
@@ -535,6 +536,24 @@ async def _handle_manager_command(message: discord.Message, word: str) -> bool:
                     for i, v in sorted(EXTRAS.limited.items(), key=lambda kv: kv[1]["start"])]
             await message.channel.send("🕰️ **Limited shop**\n" + ("\n".join(rows) or "Nothing listed."), delete_after=120,
                                        allowed_mentions=discord.AllowedMentions.none())
+            return
+        if sub == "season" and args.strip():
+            name, _, when = args.strip().partition(" ")
+            ids = [i for i, v in CATALOG.items() if v.get("sale") and v.get("season", "").lower().replace(" ", "") == name.lower()]
+            period = _parse_period(when.strip())
+            if not ids or isinstance(period, str):
+                await reply("❌ " + (period if ids else f"I have no season set called `{name}` (try `newyear`).")
+                            + "\nUsage: `?limitedshop season newyear <start> <end>`", keep=90)
+                return
+            if not EXTRAS.ready:
+                await reply("❌ The limited shop hasn't loaded from the database yet — try again in a minute.")
+                return
+            rows = []
+            for i in ids:
+                err = await EXTRAS.limited_add(i, CATALOG[i]["sale"], period[0], period[1], mgr.id)
+                rows.append(f"❌ `{i}`: {err}" if err else f"✅ `{i}` — {pamt(CATALOG[i]['sale'])}")
+            await reply(f"<t:{period[0]}:f> → <t:{period[1]}:f>\n" + "\n".join(rows), keep=120)
+            await log_event(f"🕰️ `?limitedshop season {name}` by <@{mgr.id}>: {len(ids)} items")
             return
         if sub not in ("add", "price", "time", "remove") or not args.strip():
             await reply("Usage:\n" + usage, keep=90)
@@ -1024,6 +1043,7 @@ async def _handle_manager_command(message: discord.Message, word: str) -> bool:
             "`?preview item_id` — see any design on yourself (even seasonal ones not in the shop), nothing is bought\n"
             "`?customid` — every design / inspect card / tag / 777-style ID, including seasonal and unlisted ones\n"
             "`?limitedshop add <item_id> <price> <start> <end>` — e.g. `add slots_christmas 250 2026-12-01 2026-12-31`\n"
+            "`?limitedshop season newyear <start> <end>` — the whole New Year set\n"
             "`?limitedshop price <item_id> <new_price>` · `?limitedshop time <item_id> <start> <end>` · "
             "`?limitedshop remove <item_id>` · `?limitedshop list`\n"
             f"Dates: `YYYY-MM-DD` or `YYYY-MM-DD HH:MM`, in {LIMIT_RESET_TZ}"))
