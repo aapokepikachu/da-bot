@@ -4148,3 +4148,25 @@ def test_season_listing_and_new_year_designs_render(fresh, monkeypatch):
     monkeypatch.setattr(bot.time, "time", lambda: 1798450000.0)
     run(bot._handle_manager_command(m, "?limitedshop"))
     assert {i for i, v in bot.CATALOG.items() if v.get("sale")} <= set(bot.EXTRAS.limited)
+
+
+def test_lobby_potion_button_quick_buy_inventory_and_closed_after_start(fresh, monkeypatch):
+    g = bot.GamblinSession(MagicMock(), 0)
+    monkeypatch.setattr(bot, "GAMBLIN", g)
+    bot.POINTS.balance[1] = 100
+
+    async def go():
+        v = bot.LobbyPotionView(1)
+        assert v.embed.title == "🛒 Quick buy" and len(v.children) == len(bot.POTIONS)
+        i = interaction(1)
+        await v.children[0].callback(i)                                  # buy -> inventory
+        assert v.embed.title == "🎒 Your potions" and [c.label for c in v.children] == ["Use Lucky Paw", "Buy more"]
+        g.phase = "betting"
+        await v.children[0].callback(i)                                  # the panel was left open
+        assert bot.buff_active(1) == "" and "started" in i.response.edit_message.call_args.kwargs["content"]
+        assert bot.potion_use(1, "paw")                                  # /potions and /shop are closed too
+        late = interaction(1)
+        await bot._send_potions(late, lobby=True)
+        assert "started" in late.response.send_message.call_args.args[0]
+
+    run(go())

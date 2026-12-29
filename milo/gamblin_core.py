@@ -614,7 +614,7 @@ async def handle_gamblin_click(interaction: discord.Interaction, custom_id: str)
             g.players[uid] = GPlayer(uid)
             await interaction.response.send_message(
                 f"🎰 <@{uid}> is participating! ({len(g.players)} in)",
-                view=_gview(_potion_button()), allowed_mentions=discord.AllowedMentions(everyone=False, roles=False, users=True),
+                allowed_mentions=discord.AllowedMentions(everyone=False, roles=False, users=True),
             )
         return
 

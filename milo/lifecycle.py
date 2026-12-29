@@ -211,7 +211,7 @@ async def on_interaction(interaction: discord.Interaction):
         elif custom_id.startswith(THINK_BUTTON_PREFIX):
             await _handle_think_click(interaction, custom_id)
         elif custom_id.startswith(POTION_PREFIX):
-            await _send_potions(interaction)
+            await _send_potions(interaction, lobby=True)
         elif custom_id.startswith(GAMBLIN_PREFIX):
             await handle_gamblin_click(interaction, custom_id)
         elif custom_id.startswith(BJ_PREFIX):

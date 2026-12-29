@@ -91,6 +91,8 @@ def potion_use(uid: int, pid: str) -> str | None:
         return _POINTS_UNAVAILABLE
     if frozen_block(uid):
         return frozen_block(uid)
+    if GAMBLIN is not None and GAMBLIN.phase != "lobby":
+        return "⏳ A game is running. Potions can be drunk only before it starts."
     if _waiting_bet(uid):
         return "⏳ You have a bet waiting. Drink it after this bet settles."
     on = buff_active(uid)
@@ -180,16 +182,75 @@ class PotionView(OwnerView):
         await self._act(interaction, potion_use, "You drank")
 
 
-async def _send_potions(interaction: discord.Interaction) -> None:
-    """The /potions command and the 'Use potion' button under a Gamblin join."""
+_LOBBY_ONLY = "⏳ The game has started. Potions can only be used before it starts."
+
+
+class LobbyPotionView(OwnerView):
+    """Behind the lobby's 'Use potion' button: your potions if you have any, else quick buy."""
+
+    def __init__(self, owner_id: int, shopping: bool = False) -> None:
+        super().__init__(owner_id, timeout=120)
+        self.shopping = shopping
+        self.embed = self._render()
+
+    def _render(self) -> discord.Embed:
+        self.clear_items()
+        on = buff_active(self.owner_id)
+        inv = (EXTRAS.buffs.get(self.owner_id) or {}).get("inv", {})
+        buying = self.shopping or not (inv or on)
+        shown = list(POTIONS) if buying else [k for k in POTIONS if inv.get(k)]
+        lines = []
+        if on:
+            lines.append(f"Active: {POTIONS[on]['emoji']} **{POTIONS[on]['name']}**")
+        for i, pid in enumerate(shown):
+            p = POTIONS[pid]
+            lines.append(f"{p['emoji']} **{p['name']}** " + (f"· {pamt(p['price'])}" if buying else f"×{inv[pid]}") + f"\n{p['blurb']}")
+            if buying:
+                self._add(str(p["price"]), self._act(potion_buy, pid, "Bought"), i // 3, discord.ButtonStyle.success, p["emoji"])
+            elif not on:
+                self._add(f"Use {p['name']}", self._act(potion_use, pid, "You drank"), i // 3, discord.ButtonStyle.primary, p["emoji"])
+        if not buying:
+            self._add("Buy more", self._toggle, 2, discord.ButtonStyle.secondary, "🛒")
+        elif inv or on:
+            self._add("My potions", self._toggle, 2, discord.ButtonStyle.secondary, "🎒")
+        title = "🛒 Quick buy" if buying else "🎒 Your potions"
+        if buying:
+            lines.insert(0, f"Balance: **{pfmt(POINTS.points(self.owner_id))}**")
+        return discord.Embed(title=title, description="\n".join(lines), color=discord.Color.purple())
+
+    async def _show_again(self, interaction: discord.Interaction, note: str | None) -> None:
+        self.embed = self._render()
+        await interaction.response.edit_message(content=note, embed=self.embed, view=self)
+
+    async def _toggle(self, interaction: discord.Interaction) -> None:
+        self.shopping = not self.shopping
+        await self._show_again(interaction, None)
+
+    def _act(self, fn, pid: str, done: str):
+        async def press(interaction: discord.Interaction) -> None:
+            if GAMBLIN is None or GAMBLIN.phase != "lobby":                      # an old panel after the start
+                await interaction.response.edit_message(content=_LOBBY_ONLY, embed=None, view=None)
+                return
+            err = fn(self.owner_id, pid)
+            if err is None:
+                self.shopping = False                                            # after buying, show it ready to use
+            await self._show_again(interaction, err or f"{POTIONS[pid]['emoji']} {done} **{POTIONS[pid]['name']}**.")
+        return press
+
+
+async def _send_potions(interaction: discord.Interaction, lobby: bool = False) -> None:
+    """The /potions command, and (lobby=True) the 'Use potion' button next to Join."""
+    if lobby and (GAMBLIN is None or GAMBLIN.phase != "lobby"):
+        await interaction.response.send_message(_LOBBY_ONLY, ephemeral=True)
+        return
     if interaction.guild_id is not None and not is_allowed_guild(interaction.guild_id):
         await interaction.response.send_message("This bot is not configured for this server.", ephemeral=True)
         return
     if not (POINTS.ready and EXTRAS.ready):
         await interaction.response.send_message(_POINTS_UNAVAILABLE, ephemeral=True)
         return
-    view = PotionView(interaction.user.id)
-    await interaction.response.send_message(embed=view.current_embed(), view=view, ephemeral=True)
+    view = LobbyPotionView(interaction.user.id) if lobby else PotionView(interaction.user.id)
+    await interaction.response.send_message(embed=view.embed if lobby else view.current_embed(), view=view, ephemeral=True)
 
 
 @bot.tree.command(name="potions", description="Buy and drink potions for Gamblin games.")

@@ -425,7 +425,7 @@ async def handle_bj_click(interaction: discord.Interaction, custom_id: str) -> N
             else:
                 await interaction.response.send_message(
                     f"🃏 <@{uid}> is participating! ({len(g.players)} in)",
-                    view=_gview(_potion_button()), allowed_mentions=discord.AllowedMentions(everyone=False, roles=False, users=True),
+                    allowed_mentions=discord.AllowedMentions(everyone=False, roles=False, users=True),
                 )
         return
 
@@ -836,7 +836,7 @@ async def handle_dk_click(interaction: discord.Interaction, custom_id: str) -> N
             else:
                 await interaction.response.send_message(
                     f"🦆 <@{uid}> is participating! ({len(g.players)} in)",
-                    view=_gview(_potion_button()), allowed_mentions=discord.AllowedMentions(everyone=False, roles=False, users=True),
+                    allowed_mentions=discord.AllowedMentions(everyone=False, roles=False, users=True),
                 )
         return
 
@@ -1173,7 +1173,7 @@ async def handle_rl_click(interaction: discord.Interaction, custom_id: str) -> N
             else:
                 await interaction.response.send_message(
                     f"🎡 <@{uid}> is participating! ({len(g.players)} in)",
-                    view=_gview(_potion_button()), allowed_mentions=discord.AllowedMentions(everyone=False, roles=False, users=True),
+                    allowed_mentions=discord.AllowedMentions(everyone=False, roles=False, users=True),
                 )
         return
 
@@ -1477,7 +1477,7 @@ async def handle_pick_click(interaction: discord.Interaction, custom_id: str, cl
                 await say(err)
             else:
                 await interaction.response.send_message(f"{emoji} <@{uid}> is participating! ({len(g.players)} in)",
-                                                        view=_gview(_potion_button()), allowed_mentions=discord.AllowedMentions(everyone=False, roles=False, users=True))
+                                                        allowed_mentions=discord.AllowedMentions(everyone=False, roles=False, users=True))
         return
 
     if action == "bet":
@@ -1892,7 +1892,7 @@ async def handle_cr_click(interaction: discord.Interaction, custom_id: str) -> N
                 await say(err)
             else:
                 await interaction.response.send_message(f"🚀 <@{uid}> is participating! ({len(g.players)} in)",
-                                                        view=_gview(_potion_button()), allowed_mentions=discord.AllowedMentions(everyone=False, roles=False, users=True))
+                                                        allowed_mentions=discord.AllowedMentions(everyone=False, roles=False, users=True))
         return
 
     if action == "out":                                   # the cash-out button: instant memory work, no awaits before the flag

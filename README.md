@@ -1513,7 +1513,7 @@ Someone schedules a **private voice meeting** with a password. Milo does not cre
 
 ## 37. Potions, automatic quests, lottery pity, New Year set (v8.0)
 
-**Potions** (`/shop` → Buffs, `/potions`, or **🧪 Use potion** under a game join). Gamblin only. One active at a time, none while your bet is waiting, at most 5 of each. Games' draws are shared and never change; potions act when your bet settles. Potion bonuses change the balance only (no leaderboard, no game stats). Pushes use nothing. Prices suit `GAMBLIN_MAX_BET=100`; review them if you raise it.
+**Potions** (`/shop` → Buffs, `/potions`, or **🧪 Use potion** next to Join in the lobby, before the game starts: it shows your potions, or quick buy if you have none). Gamblin only. Drinking is blocked from game start until the game ends. One active at a time, none while your bet is waiting, at most 5 of each. Games' draws are shared and never change; potions act when your bet settles. Potion bonuses change the balance only (no leaderboard, no game stats). Pushes use nothing. Prices suit `GAMBLIN_MAX_BET=100`; review them if you raise it.
 
 | Potion | Price | Effect |
 |---|---|---|
