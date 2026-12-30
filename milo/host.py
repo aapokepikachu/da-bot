@@ -418,7 +418,11 @@ def _shop_misc_embed(uid: int) -> discord.Embed:
         f"{pamt(HOST_REWARD_PER_PLAYER)} for every other player who joins.\n"
         f"You get **{HOST_TOKEN_FREE} free every week** (it expires on Sunday night) and **+1** for claiming a weekly quest. **Bought ones never expire.**\n"
         f"You have: **{free}** free this week + **{paid}** bought."))
-    e.set_footer(text="Misc items are not cosmetics. They are used up when you use them.")
+    e.add_field(name=f"🤖 Auto Daily bundle — {pamt(AUTO_DAILY_PRICE)}", inline=False, value=(
+        f"Bought once. When you run `/daily` it buys up to {AUTO_DAILY_TICKETS} lottery tickets, buys the bonus spin packs and spins everything "
+        "(tickets and packs are paid from your balance). Turn it on in `/inventory`."
+        + ("\n**You own it.**" if auto_daily_owned(uid) else "")))
+    e.set_footer(text="Misc items are not cosmetics.")
     return e
 
 
@@ -449,6 +453,20 @@ class ShopMiscView(discord.ui.View):
         super().__init__(timeout=300)
         self.owner_id = owner_id
         self.buy_btn.label = f"Buy 1 · {pamt(HOST_TOKEN_PRICE)}"[:80]
+        if auto_daily_owned(owner_id):
+            self.auto_btn.disabled, self.auto_btn.label = True, "Auto Daily owned"
+        else:
+            self.auto_btn.label = f"Auto Daily · {pamt(AUTO_DAILY_PRICE)}"[:80]
+
+    @discord.ui.button(label="Auto Daily", emoji="🤖", style=discord.ButtonStyle.primary, row=1)
+    async def auto_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        uid = self.owner_id
+        if button.label.startswith("Confirm"):                      # second press buys
+            text = auto_daily_buy(uid)
+            await interaction.response.edit_message(content=text, embed=_shop_misc_embed(uid), view=ShopMiscView(uid))
+            return
+        button.label = f"Confirm · {pamt(AUTO_DAILY_PRICE)}"[:80]
+        await interaction.response.edit_message(content="🤖 Press again to buy Auto Daily.", view=self)
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         if interaction.user.id != self.owner_id:

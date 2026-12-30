@@ -97,6 +97,8 @@ def _chores_text(uid: int, just_did: str) -> str | None:
             todo.append(f"`/slots` — **{left}** free spin{'s' if left != 1 else ''} left")
     if just_did != "lottery" and POINTS.ticket_count(uid, day) == 0:
         todo.append("`/lottery` — you have no ticket for tonight's draw")
+    if just_did == "daily" and EXTRAS.ready and solo_left(uid) > 0:
+        todo.append(f"`/solo` — **{solo_left(uid)}** solo plays left")
     todo.append("`/quest` — check your daily and weekly quests and complete them for rewards")
     head = {"daily": "✅ Daily claimed!", "slots": "🎰 Nice spin!", "lottery": "🎟️ Ticket bought, good luck!"}.get(just_did, "🐾")
     return f"{head} Still on today's list:\n" + "\n".join(f"• {t}" for t in todo)
@@ -105,6 +107,8 @@ def _chores_text(uid: int, just_did: str) -> str | None:
 async def _send_chores(interaction: discord.Interaction, just_did: str) -> None:
     """Send the nudge as a private follow-up. It is only a reminder, so a failure here never matters."""
     uid = interaction.user.id
+    if just_did == "daily":
+        await _auto_daily(interaction)
     news = EXTRAS.quest_news_text(uid)
     if news:
         try:
@@ -198,6 +202,7 @@ class StreakInsuranceView(discord.ui.View):
         POINTS.claim_daily(uid, day, 1, _daily_reward_now(1))
         await interaction.response.edit_message(content="Streak reset — nothing was charged.", embed=None, view=None)
         await self._public_card(interaction, _daily_card(self.user, uid, 1, streak, streak > 1))
+        await _auto_daily(interaction)
         await _send_chores(interaction, "daily")
 
     async def on_timeout(self) -> None:

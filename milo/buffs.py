@@ -14,6 +14,7 @@ POTION_PREFIX = "pot:"
 POTION_MAX_HELD = 5
 POTION_HOUR = 3600
 POTION_BONUS_CAP = 500                     # most one win can get extra
+POTION_STAKE_CAP = 100                     # potions work on at most this much of a bet, so bigger bets can't make them profitable
 
 POTIONS: dict[str, dict] = {
     "paw":   {"emoji": "🍀", "name": "Lucky Paw", "price": 30, "timed": False,
@@ -22,10 +23,14 @@ POTIONS: dict[str, dict] = {
               "blurb": "Next bet: if it wins, +30% extra profit."},
     "net":   {"emoji": "🛡️", "name": "Safety Net", "price": 45, "timed": False,
               "blurb": "Your next LOST bet returns 40% of it. Waits until you lose."},
-    "hour":  {"emoji": "⏳", "name": "Lucky Hour", "price": 90, "timed": True,
+    "hour":  {"emoji": "⏳", "name": "Lucky Hour", "price": 150, "timed": True,
               "blurb": "1 hour: every lost bet has an 8% chance to be refunded."},
-    "gold":  {"emoji": "🌟", "name": "Golden Hour", "price": 90, "timed": True,
+    "gold":  {"emoji": "🌟", "name": "Golden Hour", "price": 150, "timed": True,
               "blurb": "1 hour: every win gets +10% extra profit."},
+    "diamond": {"emoji": "💎", "name": "Diamond Tonic", "price": 70, "timed": False,
+                "blurb": "Next bet: if it wins, +60% extra profit."},
+    "honey": {"emoji": "🍯", "name": "Honey Hour", "price": 100, "timed": True,
+              "blurb": "1 hour: every lost bet returns 5%."},
 }
 
 
@@ -34,7 +39,14 @@ def _clean_buff(raw) -> dict | None:
         data = json.loads(raw) if isinstance(raw, str) else raw
         inv = {k: min(POTION_MAX_HELD, int(v)) for k, v in (data.get("inv") or {}).items() if k in POTIONS and int(v) > 0}
         on = data.get("on") if data.get("on") in POTIONS else ""
-        return {"inv": inv, "on": on, "until": max(0, int(data.get("until") or 0)), "lp": max(0, min(100, int(data.get("lp") or 0)))}
+        rec = {"inv": inv, "on": on, "until": max(0, int(data.get("until") or 0)), "lp": max(0, min(100, int(data.get("lp") or 0)))}
+        if data.get("sd"):                                          # today's solo plays
+            rec["sd"], rec["sn"] = str(data["sd"])[:10], max(0, int(data.get("sn") or 0))
+        if data.get("lday"):                                        # today's net result, for the loss limit
+            rec["lday"], rec["lnet"] = str(data["lday"])[:10], int(data.get("lnet") or 0)
+        if data.get("ad"):                                          # Auto Daily bundle: owned, switched on
+            rec["ad"], rec["adon"] = 1, 1 if data.get("adon") else 0
+        return rec
     except (TypeError, ValueError, AttributeError):
         return None
 
@@ -60,7 +72,9 @@ def buff_active(uid: int) -> str:
 
 
 def _waiting_bet(uid: int) -> int:
-    """Points this player has locked in the running game."""
+    """Points this player has locked in the running game or solo round."""
+    if uid in SOLO_HELD:
+        return SOLO_HELD[uid]
     p = GAMBLIN.players.get(uid) if GAMBLIN is not None else None
     return p.pending if p is not None else 0
 
@@ -74,7 +88,7 @@ def potion_buy(uid: int, pid: str) -> str | None:
     pot, r = POTIONS[pid], buff_rec(uid)
     if r["inv"].get(pid, 0) >= POTION_MAX_HELD:
         return f"You can hold at most {POTION_MAX_HELD} of one potion."
-    free = POINTS.points(uid) - _waiting_bet(uid)
+    free = POINTS.points(uid) - (0 if uid in SOLO_HELD else _waiting_bet(uid))
     if free < pot["price"]:
         return f"{pot['emoji']} **{pot['name']}** costs {pfmt(pot['price'])} and you have {pamt(free)} free."
     POINTS.add_balance(uid, -pot["price"])
@@ -115,17 +129,23 @@ def potion_on_settle(uid: int, stake: int, payout: int) -> tuple[int, str]:
     if not pid or payout == stake:
         return 0, ""
     won, extra = payout > stake, 0
+    if stake > POTION_STAKE_CAP:                                 # work on the first 100 of a bigger bet
+        payout, stake = payout * POTION_STAKE_CAP // stake, POTION_STAKE_CAP
     if pid == "paw" and not won and random.random() < 0.20:
-        extra = min(stake, GAMBLIN_MAX_BET)                     # refunds never exceed a max bet's worth (a doubled hand is bigger)
+        extra = stake
     elif pid == "tonic" and won:
         extra = min(POTION_BONUS_CAP, (payout - stake) * 30 // 100)
+    elif pid == "diamond" and won:
+        extra = min(POTION_BONUS_CAP, (payout - stake) * 60 // 100)
+    elif pid == "honey" and not won:
+        extra = (stake - payout) * 5 // 100
     elif pid == "net" and not won:
-        extra = min(stake - payout, GAMBLIN_MAX_BET) * 40 // 100
+        extra = (stake - payout) * 40 // 100
     elif pid == "hour" and not won and random.random() < 0.08:
-        extra = min(stake - payout, GAMBLIN_MAX_BET)
+        extra = stake - payout
     elif pid == "gold" and won:
         extra = min(POTION_BONUS_CAP, (payout - stake) * 10 // 100)
-    if pid in ("paw", "tonic") or (pid == "net" and not won):
+    if pid in ("paw", "tonic", "diamond") or (pid == "net" and not won):
         buff_rec(uid)["on"] = ""
         buff_changed(uid)
     if extra <= 0:
@@ -139,7 +159,7 @@ def _potion_embed(uid: int) -> discord.Embed:
     if on:
         now = f"{POTIONS[on]['emoji']} **{POTIONS[on]['name']}**" + (f" · ends <t:{r['until']}:R>" if POTIONS[on]["timed"] else " · waiting for your bet")
     e = discord.Embed(title="🧪 Buffs", color=discord.Color.purple(),
-                      description=f"Balance: **{pfmt(POINTS.points(uid))}**\nActive: {now}\nOne potion at a time. Works in Gamblin games only.")
+                      description=f"Balance: **{pfmt(POINTS.points(uid))}**\nActive: {now}\nOne potion at a time. Works in Gamblin and /solo, on up to 100 of a bet.")
     for pid, p in POTIONS.items():
         e.add_field(name=f"{p['emoji']} {p['name']} — {pamt(p['price'])}", value=f"{p['blurb']}\nYou have **{r['inv'].get(pid, 0)}**", inline=False)
     return e
@@ -210,9 +230,9 @@ class LobbyPotionView(OwnerView):
             elif not on:
                 self._add(f"Use {p['name']}", self._act(potion_use, pid, "You drank"), i // 3, discord.ButtonStyle.primary, p["emoji"])
         if not buying:
-            self._add("Buy more", self._toggle, 2, discord.ButtonStyle.secondary, "🛒")
+            self._add("Buy more", self._toggle, 3, discord.ButtonStyle.secondary, "🛒")
         elif inv or on:
-            self._add("My potions", self._toggle, 2, discord.ButtonStyle.secondary, "🎒")
+            self._add("My potions", self._toggle, 3, discord.ButtonStyle.secondary, "🎒")
         title = "🛒 Quick buy" if buying else "🎒 Your potions"
         if buying:
             lines.insert(0, f"Balance: **{pfmt(POINTS.points(self.owner_id))}**")

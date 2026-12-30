@@ -230,7 +230,7 @@ Set these in `.env` locally or in Render's Environment tab. `.env.example` has a
 |---|---|---|
 | `GAMBLIN_LOBBY_SECONDS` / `GAMBLIN_ROUNDS` | Optional | Join window (default `90`) and rounds per event (default `3`). |
 | `GAMBLIN_BET_SECONDS` | Optional | Time to pick reels and bet each Slots Gamblin round (default `45`). |
-| `GAMBLIN_MIN_BET` / `GAMBLIN_MAX_BET` | Optional | Smallest and largest single bet. Defaults `5` and `100`. |
+| `GAMBLIN_MIN_BET` / `GAMBLIN_MAX_BET` | Optional | Smallest and largest single bet. Defaults `5` and `1000`. |
 | `GAMBLIN_MAX_PLAYERS` / `GAMBLIN_MAX_MULT` | Optional | Table size (default `25`) and the cap on 3-of-a-kind multipliers (default `500`). |
 | `GAMBLIN_BJ_ROUNDS` / `GAMBLIN_BJ_BET_SECONDS` / `GAMBLIN_BJ_TURN_SECONDS` | Optional | Blackjack: rounds (default `5`), betting window (`30`), and time to play your hand (`40`). |
 | `GAMBLIN_DUCK_ROUNDS` / `GAMBLIN_DUCK_BET_SECONDS` | Optional | Duck Race: races (default `3`) and betting window (`30`). |
@@ -625,7 +625,7 @@ In the Gamblin channel: deny **Send Messages** (and Create Threads) for `@everyo
 2. **Rounds** (`GAMBLIN_ROUNDS`, default 3). Each round has one betting window (`GAMBLIN_BET_SECONDS`, default 45). Tap **🎰 Pick your reels** and a private panel opens (it looks like this, with headings between rows of buttons):
    - **REEL 1 / REEL 2 / REEL 3** — one row of symbol buttons each (🍒 🍋 🍉 🍇 ⭐ 7️⃣, two rows of three). Press one symbol per reel; it turns green. Press it again to un-pick, or press another to switch.
    - **QUICK SELECT** — 🍒🍒🍒, 🍋🍋🍋, 🍉🍉🍉, 🍇🍇🍇, ⭐⭐⭐, 7️⃣7️⃣7️⃣ picks all three reels at once. While one is on, the reel buttons and the other quick buttons are locked; press the green one again (or **Clear**) to undo.
-   - **Proceed to bet** — enabled once every reel has a pick. Then choose the amount (fixed bets 5 / 10 / 20 / 30 / 40 / 50 / 70 / 100, then All-in-or-Max if it isn't one of them, and ✏️ Custom popup) → see your exact payouts → 🔒 Lock. A bet can't be changed once locked.
+   - **Proceed to bet** — enabled once every reel has a pick. Then choose the amount (fixed bets 5, 10, 25, 30, 40, 50, 75, 100% of the max bet, then All-in-or-Max if it isn't one of them, and ✏️ Custom popup) → see your exact payouts → 🔒 Lock. A bet can't be changed once locked.
    - **The spin:** when betting closes, Milo spins reel 1, reel 2 and reel 3 one at a time. You win if **any** of your picks match their reel: **1 match** pays at least x1.2, **2 matches** pay more, and **all 3** pay a big bonus. The exact multipliers are shown for your picks before you lock in.
 3. **Betting is private** (panels only you can see). Bets are `GAMBLIN_MIN_BET`–`GAMBLIN_MAX_BET`; one bet per round.
 4. **Results** are posted after the spin, then standings at the end.
@@ -648,7 +648,7 @@ The Gamblin reels are weighted: 🍒 24% · 🍋 21% · 🍉 18% · 🍇 16% · 
 - Points are virtual only — never cash or prizes.
 
 ### The bet panel (every game)
-When you place a bet, the private panel offers the fixed bets **5, 10, 20, 30, 40, 50, 70 and 100** (only the ones you can afford and that fit `GAMBLIN_MIN_BET`–`GAMBLIN_MAX_BET`), then an **All-in** or **Max bet** button if your limit isn't one of those, and **✏️ Custom** for any amount.
+When you place a bet, the private panel offers the fixed bets **5, 10, 25, 30, 40, 50, 75 and 100% of the max bet** (only the ones you can afford and that fit `GAMBLIN_MIN_BET`–`GAMBLIN_MAX_BET`), then an **All-in** or **Max bet** button if your limit isn't one of those, and **✏️ Custom** for any amount.
 
 ### Daily scheduled games
 Each day Milo schedules `DAILY_RANDOM_GAMES` random games between `DAILY_GAMES_START_TIME` and `DAILY_GAMES_END_TIME`, at least 25 minutes apart, plus one guaranteed game at `DAILY_FIXED_GAME_TIME`. The schedule is saved (`milo:gamblin:daily`), shown in the midnight and lottery messages, survives restarts, and a game more than 10 minutes late is skipped. When one ends, Milo announces the next one (no @everyone; only the real game start pings). Changed env values apply from the **next** day's schedule.
@@ -663,7 +663,7 @@ Start it with **`?gamblin`** and pick **🃏 Blackjack** (or type `?gamblin bj`)
 ### How a game runs
 1. **Lobby:** `@everyone` ping, Join button, countdown (same as Gamblin).
 2. **Rounds** (`GAMBLIN_BJ_ROUNDS`, default 5), each against the dealer:
-   - **Betting window** (30s): press **💰 Place bet**, pick a stake privately (fixed bets 5 / 10 / 20 / 30 / 40 / 50 / 70 / 100, All-in or Max, ✏️ Custom popup), confirm, 🔒 lock. Late joiners can sit down any round.
+   - **Betting window** (30s): press **💰 Place bet**, pick a stake privately (fixed bets 5, 10, 25, 30, 40, 50, 75, 100% of the max bet, All-in or Max, ✏️ Custom popup), confirm, 🔒 lock. Late joiners can sit down any round.
    - **Deal:** everyone's cards are public on the table message; the dealer shows one card.
    - **Your move** (40s): press **🃏 My hand** for a private panel with **Hit**, **Stand**, **Double** (first two cards of a hand only) and **Split** (a pair on your first two cards). Idle players auto-stand. The round moves on as soon as everyone has finished.
    - **Dealer** reveals and draws to 17, then every bet is settled and shown on the table.
@@ -696,7 +696,7 @@ Sessions live in memory (a restart ends it). Points are virtual only.
 Pick **🦆 Duck Race** in `?gamblin`. **3 races** by default (`GAMBLIN_DUCK_ROUNDS`).
 
 **Each race:**
-1. **Betting (30s):** Milo posts the line-up of six ducks 🟥 Quackers · 🟦 Sir Waddles · 🟩 Puddles · 🟨 Drake · 🟪 Beaky · 🟧 Feathers with each one's payout and win chance. The odds are **shuffled between ducks every race**, so yesterday's favourite isn't always today's. Press **💰 Place bet**, pick a duck, pick a stake (fixed bets 5 / 10 / 20 / 30 / 40 / 50 / 70 / 100, All-in or Max, ✏️ Custom popup), confirm, 🔒 lock. **One bet per race.** Newcomers can join any race.
+1. **Betting (30s):** Milo posts the line-up of six ducks 🟥 Quackers · 🟦 Sir Waddles · 🟩 Puddles · 🟨 Drake · 🟪 Beaky · 🟧 Feathers with each one's payout and win chance. The odds are **shuffled between ducks every race**, so yesterday's favourite isn't always today's. Press **💰 Place bet**, pick a duck, pick a stake (fixed bets 5, 10, 25, 30, 40, 50, 75, 100% of the max bet, All-in or Max, ✏️ Custom popup), confirm, 🔒 lock. **One bet per race.** Newcomers can join any race.
 2. **The race:** the message animates with ducks waddling across the track to the 🏁 (about 15 seconds).
 3. **Results:** podium, then every bet with its win or loss.
 
@@ -1286,7 +1286,7 @@ The suite (`tests/test_milo.py`) covers the economy, the shop and catalog, Inspe
 - [ ] `?preview slots_newyear` shows the design without buying it.
 - [ ] `/daily`, then check the private "still on today's list" message appears once.
 - [ ] `?presentdrop 10 2 christmas Hello!`: several people claim once each; after 2 minutes the button is disabled and the totals show; `?presentdrop list` is then empty. Redeploy mid-drop and confirm it still closes on time.
-- [ ] A Gamblin bet panel shows 5 / 10 / 20 / 30 / 40 / 50 / 70 / 100 (no percentages).
+- [ ] A Gamblin bet panel shows 5, 10, 25, 30, 40, 50, 75, 100% of the max bet (no percentages).
 - [ ] `/quest`: spin 10 times, press **Claim** and confirm +15 arrives; claim again and see "Nothing to claim"; check the weekly bars grew too.
 - [ ] Blackjack: when you are dealt a pair, **✂️ Split** appears; both hands show on the table, Hit/Stand go to the ▶ hand, and both are settled separately.
 - [ ] `/slots` → **Spin all** with 40 or more spins ready (use `?bonus start slots 25 silent` to get them): the result arrives as 2-3 messages of 20 spins, every spin number is there (none missing at the end), the last message has the totals and the **Highlights** list, and no separate "you won on spin #3" messages appear. Try it once in each spin-all design.
@@ -1513,15 +1513,15 @@ Someone schedules a **private voice meeting** with a password. Milo does not cre
 
 ## 37. Potions, automatic quests, lottery pity, New Year set (v8.0)
 
-**Potions** (`/shop` → Buffs, `/potions`, or **🧪 Use potion** next to Join in the lobby, before the game starts: it shows your potions, or quick buy if you have none). Gamblin only. Drinking is blocked from game start until the game ends. One active at a time, none while your bet is waiting, at most 5 of each. Games' draws are shared and never change; potions act when your bet settles. Potion bonuses change the balance only (no leaderboard, no game stats). Pushes use nothing. Prices suit `GAMBLIN_MAX_BET=100`; review them if you raise it.
+**Potions** (`/shop` → Buffs, `/potions`, or **🧪 Use potion** next to Join in the lobby, before the game starts: it shows your potions, or quick buy if you have none). Gamblin only. Drinking is blocked from game start until the game ends. One active at a time, none while your bet is waiting, at most 5 of each. Games' draws are shared and never change; potions act when your bet settles. Potion bonuses change the balance only (no leaderboard, no game stats). Pushes use nothing. Potions work on at most 100 of a bet (a bigger bet counts its first 100).
 
 | Potion | Price | Effect |
 |---|---|---|
 | 🍀 Lucky Paw | 30 | Next bet: if lost, 20% chance of a full refund |
 | 💰 Golden Tonic | 40 | Next bet: if won, +30% profit (max 500) |
 | 🛡️ Safety Net | 45 | Next lost bet returns 40% |
-| ⏳ Lucky Hour | 90 | 1 hour: each lost bet has an 8% refund chance |
-| 🌟 Golden Hour | 90 | 1 hour: +10% profit on wins |
+| ⏳ Lucky Hour | 150 | 1 hour: each lost bet has an 8% refund chance |
+| 🌟 Golden Hour | 150 | 1 hour: +10% profit on wins |
 
 **Quests** are paid as soon as they are finished (`QUEST_AUTO_CLAIM=off` restores the Claim button). Players are told after `/slots`, `/daily`, `/lottery`, in `/quest`, or when a game ends.
 
@@ -1532,3 +1532,23 @@ Someone schedules a **private voice meeting** with a password. Milo does not cre
 **New Year set**: `?limitedshop season newyear <start> <end>` lists all seven designs. For codes: `?addredeem CODE card_newyear,tag_newyear`.
 
 Data: Redis hash `milo:buffs` (potions and pity), included in `?backup`. A restore only adds potion records for players who have none.
+
+## 38. Solo games and the 1000 bet cap (v8.2)
+
+`/solo`: any Gamblin game, one round, alone. `SOLO_DAILY_LIMIT` plays a day in total (default 10, resets at midnight). The same odds and payouts as Gamblin. Blackjack has hit, stand, double and split; Crash uses auto cash-out; Slots picks each reel from a menu.
+
+- Counts for the leaderboard and `/gamblinstats`, not for Gamblin quests.
+- Paused while a group game runs.
+- The stake leaves the balance when the round starts and is returned if Milo shuts down mid-round. A hard crash of the host can lose a stake that was saved mid-round.
+
+**Bets:** `GAMBLIN_MAX_BET` default is now 1000 (an env value you set still wins).  Minimum stays 5.
+
+## 39. Solo limits, safety, Auto Daily (v8.3)
+
+- **Solo:** max bet `SOLO_MAX_BET` (100), `SOLO_MAX_PLAYERS` (4) seats; a seat frees on **Done** or after 2 idle minutes. `SOLO_CHANNEL_ID` limits `/solo` to one channel. No animations, one message edit per action.
+- **Bet buttons:** 5, 10, 25, 30, 40, 50, 75, 100% of that table's max (solo 5 to 100, team 50 to 1000), your balance in red if lower, and Custom.
+- **Repeat** (solo): same amount and pick. Not for Higher or Lower.
+- **Daily loss limit** (`DAILY_LOSS_LIMIT` 3000): net loss over team and solo games. A Blackjack double or split in the team game can pass it.
+- **Max win** (`MAX_WIN_CAP` 10000 profit per bet). **Big win** posts (`BIG_WIN_SHOUT` 1000). Solo plays left appear after `/daily`.
+- **Potions:** 💎 Diamond Tonic 70 (next win +60% profit), 🍯 Honey Hour 100 (lost bets return 5%).
+- **Auto Daily** (`/shop` → Misc, `AUTO_DAILY_PRICE` 3000, off until switched on in `/inventory`): on `/daily` buys up to 5 lottery tickets, buys all bonus packs and spins everything.

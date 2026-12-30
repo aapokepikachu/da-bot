@@ -20,7 +20,7 @@ GAMBLIN_LOBBY_SECONDS = _env_int("GAMBLIN_LOBBY_SECONDS", 90)    # join window
 GAMBLIN_ROUNDS = _env_int("GAMBLIN_ROUNDS", 3)                   # machines per session
 GAMBLIN_BET_SECONDS = _env_int("GAMBLIN_BET_SECONDS", 45)        # time to pick reels and bet each round
 GAMBLIN_MIN_BET = _env_int("GAMBLIN_MIN_BET", 5)
-GAMBLIN_MAX_BET = max(GAMBLIN_MIN_BET, _env_int("GAMBLIN_MAX_BET", 100))
+GAMBLIN_MAX_BET = max(GAMBLIN_MIN_BET, _env_int("GAMBLIN_MAX_BET", 1000))
 GAMBLIN_MAX_PLAYERS = _env_int("GAMBLIN_MAX_PLAYERS", 25)
 GAMBLIN_MAX_MULT = _env_int("GAMBLIN_MAX_MULT", 500)             # cap on the 3-of-a-kind payouts
 GAMBLIN_RTP = 0.92                                               # long-run return: 92 back per 100 bet
@@ -208,6 +208,9 @@ class GamblinSession:
     def _settle(self, p: GPlayer, stake: int, payout: int) -> int:
         """A bet resolved: release the hold and move the real balance. Returns profit."""
         p.pending -= stake
+        full, payout = payout, cap_payout(stake, payout)
+        if payout < full:
+            self.potion_notes.append(f"🧢 <@{p.uid}> win capped at **+{MAX_WIN_CAP:,}**")
         delta = payout - stake
         p.played += 1
         p.wagered += stake
@@ -215,6 +218,7 @@ class GamblinSession:
         POINTS.apply_gamble(p.uid, delta)
         p.net += delta
         p.round_net += delta
+        note_result(p.uid, delta)
         extra, note = potion_on_settle(p.uid, stake, payout)      # a potion bonus moves the balance only: not profit, not leaderboard
         if extra:
             POINTS.add_balance(p.uid, extra)
@@ -301,7 +305,7 @@ class GamblinSession:
                 "• Pick **one symbol for each of the 3 reels**, then bet. Match 1, 2 or all 3 reels to win\n"
                 "• Your winnings count towards the **leaderboard**\n"
                 "• Everything is buttons — no typing needed\n"
-                "• `/slots` and `/ask` are paused until it's over"
+                "• `/slots`, `/ask` and `/solo` are paused until it's over"
             ),
             color=discord.Color.gold(),
         )
@@ -447,7 +451,7 @@ def _gstake_error(p: GPlayer, amt: int) -> str | None:
         return f"Maximum bet is {pfmt(GAMBLIN_MAX_BET)}."
     if amt > avail:
         return f"You only have {pfmt(avail)} free to bet."
-    return None
+    return loss_limit_error(p.uid, p.pending + amt)
 
 
 # ---- Slots Gamblin panels -----------------------------------------------------------------------------
@@ -470,15 +474,20 @@ def _g_rows(buttons: list) -> list:
     return [discord.ui.ActionRow(*buttons[i:i + 3]) for i in range(0, len(buttons), 3)]
 
 
-GAMBLIN_BET_STEPS = (5, 10, 20, 30, 40, 50, 70, 100)       # the quick-bet buttons in every Gamblin bet panel
+GAMBLIN_BET_PERCENTS = (5, 10, 25, 30, 40, 50, 75, 100)         # quick-bet buttons, as % of the table's max bet
 
 
-def _g_bet_options(avail: int, cap: int) -> list[tuple[str, int, str]]:
-    """(label, amount, colour) of the quick-bet buttons: the fixed steps you can afford (and that fit the
-    min/max bet), then an All-in / Max button when your cap is not already one of the steps."""
-    out = [(str(a), a, "grey") for a in GAMBLIN_BET_STEPS if GAMBLIN_MIN_BET <= a <= cap]
-    if cap >= GAMBLIN_MIN_BET and cap not in GAMBLIN_BET_STEPS:
-        out.append((f"{'All-in' if cap == avail else 'Max bet'} · {cap}", cap, "red"))
+def _g_bet_steps(top: int) -> list[int]:
+    return sorted({top * p // 100 for p in GAMBLIN_BET_PERCENTS if top * p // 100 >= GAMBLIN_MIN_BET})
+
+
+def _g_bet_options(avail: int, cap: int, top: int | None = None) -> list[tuple[str, int, str]]:
+    """(label, amount, colour) of the quick-bet buttons: the steps you can afford, then your own limit in red
+    (all you have) when it isn't one of them. The label is just the number."""
+    steps = _g_bet_steps(top or GAMBLIN_MAX_BET)
+    out = [(str(a), a, "grey") for a in steps if a <= cap]
+    if cap >= GAMBLIN_MIN_BET and cap not in steps:
+        out.append((str(cap), cap, "red"))
     return out
 
 
@@ -520,7 +529,7 @@ def _g_stake_layout(p: GPlayer, note: str = "") -> discord.ui.LayoutView:
                          discord.ui.ActionRow(_gb("← Reels", "gmb:edit", "grey")))
     buttons = [_gb(label, f"gmb:conf:{amt}", style) for label, amt, style in _g_bet_options(avail, cap)]
     buttons.append(_gb("✏️ Custom", "gmb:cust", "blue"))
-    rows = [discord.ui.ActionRow(*buttons[i:i + 5]) for i in range(0, len(buttons), 5)]      # an action row holds at most 5 buttons
+    rows = _g_rows(buttons)                                  # 3 in a row, so phones don't squeeze them
     return _g_layout(_g_text(head), *rows, discord.ui.ActionRow(_gb("← Reels", "gmb:edit", "grey")))
 
 

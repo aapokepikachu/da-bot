@@ -19,6 +19,9 @@ def _inventory_embed(uid: int, cat: str | None = None) -> discord.Embed:
         names = ", ".join(item_name(i) for i in owned) or "nothing yet"
         text = f"Equipped: **{_CAT_NONE_LABEL[c] if eq == 'classic' else item_name(eq)}**\nOwned ({len(owned)}): {names}"
         e.add_field(name=f"{'▶ ' if c == cat else ''}{emoji} {label}", value=text[:1020], inline=False)
+    if auto_daily_owned(uid):
+        e.add_field(name="🤖 Auto Daily", inline=False, value=(
+            f"**{'ON' if auto_daily_on(uid) else 'OFF'}** · on `/daily`: up to {AUTO_DAILY_TICKETS} lottery tickets, all slot spins and bonus packs."))
     return e
 
 
@@ -39,6 +42,12 @@ class InventoryView(discord.ui.View):
         self.cat_select = discord.ui.Select(placeholder="Pick a category…", options=cat_opts, row=0)
         self.cat_select.callback = self._cat_picked
         self.add_item(self.cat_select)
+        if auto_daily_owned(uid):
+            on = auto_daily_on(uid)
+            auto = discord.ui.Button(label=f"Auto Daily: {'ON' if on else 'OFF'}", emoji="🤖", row=3,
+                                     style=discord.ButtonStyle.success if on else discord.ButtonStyle.secondary)
+            auto.callback = self._auto
+            self.add_item(auto)
         if self.cat is None:
             return
         eq = style_of(uid, self.cat)
@@ -70,6 +79,10 @@ class InventoryView(discord.ui.View):
     async def _show(self, interaction: discord.Interaction, content: str | None = None) -> None:
         self._build()
         await interaction.response.edit_message(content=content, embed=_inventory_embed(self.owner_id, self.cat), view=self)
+
+    async def _auto(self, interaction: discord.Interaction) -> None:
+        on = auto_daily_toggle(self.owner_id)
+        await self._show(interaction, f"🤖 Auto Daily is now **{'ON' if on else 'OFF'}**.")
 
     async def _cat_picked(self, interaction: discord.Interaction) -> None:
         self.cat, self.sel = self.cat_select.values[0], None

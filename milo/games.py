@@ -150,7 +150,7 @@ class BlackjackSession(GamblinSession):
                 "• **Hit / Stand / Double / Split** — blackjack pays **3:2**, dealer stands on 17\n"
                 "• Your winnings count towards the **leaderboard**\n"
                 "• Everything is buttons — no typing needed\n"
-                "• `/slots` and `/ask` are paused until it's over"
+                "• `/slots`, `/ask` and `/solo` are paused until it's over"
             ),
             color=discord.Color.dark_green(),
         )
@@ -310,7 +310,7 @@ async def _bj_stake_panel(interaction, p: BJPlayer) -> None:
         f"🃏 **How much do you want to bet this round?**\n"
         f"You have {pcompact(avail, True)} free (max bet {GAMBLIN_MAX_BET}). Blackjack pays 3:2, win pays 1:1."
     )
-    await _gpanel(interaction, text, _gview(*buttons))
+    await _gpanel(interaction, text, _gview(*buttons, per_row=3))
 
 
 async def _bj_confirm_panel(interaction, amt: int) -> None:
@@ -558,7 +558,7 @@ RL_PREFIX = "rl:"
 
 
 async def _stake_panel(interaction, p: GPlayer, header: str, conf_id, cust_id: str, back_id: str | None = None) -> None:
-    """The shared 'how much?' panel: fixed bet steps (5, 10, 20 … 100) / All-in-or-Max / Custom popup."""
+    """The shared 'how much?' panel: fixed bet steps (GAMBLIN_BET_STEPS) / All-in-or-Max / Custom popup."""
     avail = _g_avail(p)
     cap = min(avail, GAMBLIN_MAX_BET)
     if cap < GAMBLIN_MIN_BET:
@@ -571,7 +571,7 @@ async def _stake_panel(interaction, p: GPlayer, header: str, conf_id, cust_id: s
     await _gpanel(
         interaction,
         f"{header}\nYou have {pcompact(avail, True)} free (max bet {GAMBLIN_MAX_BET}). How much?",
-        _gview(*buttons),
+        _gview(*buttons, per_row=3),
     )
 
 
@@ -634,7 +634,7 @@ class DuckRaceSession(GamblinSession):
                 "• 6 ducks with different odds — the long shots pay the most\n"
                 "• Your winnings count towards the **leaderboard**\n"
                 "• Everything is buttons — no typing needed\n"
-                "• `/slots` and `/ask` are paused until it's over"
+                "• `/slots`, `/ask` and `/solo` are paused until it's over"
             ),
             color=discord.Color.yellow(),
         )
@@ -969,7 +969,7 @@ class RouletteSession(GamblinSession):
                 "• Real European wheel (0–36): Red/Black/Odd/Even/Low/High **x2**, Dozens **x3**, one Number **x36**\n"
                 "• Your winnings count towards the **leaderboard**\n"
                 "• Everything is buttons — no typing needed\n"
-                "• `/slots` and `/ask` are paused until it's over"
+                "• `/slots`, `/ask` and `/solo` are paused until it's over"
             ),
             color=discord.Color.red(),
         )
@@ -1240,7 +1240,7 @@ async def handle_rl_click(interaction: discord.Interaction, custom_id: str) -> N
 # =========================================================================
 # 🆕 MORE GAMBLIN GAMES: 🚀 Crash · 🎲 Lucky Dice · 🎴 Higher or Lower
 #
-# Same table as every other Gamblin game: join in the lobby (or tap Place bet any time), bet 5-100 with
+# Same table as every other Gamblin game: join in the lobby (or tap Place bet any time), bet with
 # buttons, winnings count towards the leaderboard, /slots and /ask pause while it runs, one game at a time.
 # Every payout is worked out from the real odds (GAMBLIN_RTP = 92 back per 100 bet, long run), so the odds
 # shown are the odds you get. Everything is buttons; the only popup is the optional "Custom" bet amount.
@@ -1317,7 +1317,7 @@ class PickSession(GamblinSession):
                 + "".join(f"• {line}\n" for line in self.LOBBY_LINES)
                 + "• Your winnings count towards the **leaderboard**\n"
                 "• Everything is buttons — no typing needed\n"
-                "• `/slots` and `/ask` are paused until it's over"
+                "• `/slots`, `/ask` and `/solo` are paused until it's over"
             ),
             color=self.COLOR,
         )
@@ -1723,7 +1723,7 @@ class CrashSession(GamblinSession):
                 "• The rocket climbs from x1.00. Press **Cash out** any time to lock in the multiplier — or set an auto cash-out when you bet\n"
                 f"• It can crash at any moment (even right away). Max x{CRASH_CAP:g}\n"
                 "• Your winnings count towards the **leaderboard**\n"
-                "• `/slots` and `/ask` are paused until it's over"
+                "• `/slots`, `/ask` and `/solo` are paused until it's over"
             ),
             color=discord.Color.orange(),
         )

@@ -92,7 +92,7 @@ CAT_API_KEY = os.getenv("CAT_API_KEY", "").strip()
 GROQ_API_KEY = os.getenv("GROQ_API_KEY", "").strip()
 # When this process started, for the uptime line in /ping.
 START_TIME = time.time()
-BOT_VERSION = "v8.1"                                 # shown by ?status; bump it when you deliver a new zip
+BOT_VERSION = "v8.3"                                 # shown by ?status; bump it when you deliver a new zip
 
 # Optional: channels where /ask is allowed, as comma-separated channel IDs
 # (e.g. ASK_CHANNEL_IDS=111111111111111111,222222222222222222). Lets you keep
@@ -502,6 +502,7 @@ class MiloClient(discord.Client):
         # needs the HTTP session, so it must happen BEFORE the session closes.
         POINTS.stop()
         await _gamblin_shutdown()
+        solo_refund_all()
         try:
             ok, people, detail = await asyncio.wait_for(POINTS.flush("shutdown"), timeout=20)
             if ok and detail != "nothing unsaved":

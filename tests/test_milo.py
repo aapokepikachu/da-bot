@@ -1175,6 +1175,7 @@ def test_dice_and_hilo_odds_are_honest(monkeypatch):
 
 
 def test_pick_game_click_flow_and_locking(monkeypatch, fresh):
+    monkeypatch.setattr(bot, "GAMBLIN_MAX_BET", 100)          # written around a 100 cap
     g, ch = table(monkeypatch, bot.LuckyDiceSession, players=(), balance=0)
     g.phase = "lobby"; bot.POINTS.balance[300] = 1000
     i = click(bot.handle_pick_click, "ld:join", 300, bot.LuckyDiceSession); assert 300 in g.players and "participating" in sent_text(i.response.send_message.call_args)
@@ -1236,6 +1237,7 @@ def test_hilo_round_and_quiet_table_closes(monkeypatch, fresh):
 
 
 def test_crash_betting_flow_and_locks(monkeypatch, fresh):
+    monkeypatch.setattr(bot, "GAMBLIN_MAX_BET", 100)          # written around a 100 cap
     g, ch = table(monkeypatch, bot.CrashSession); g.phase = "lobby"; bot.POINTS.balance[330] = 500
     click(bot.handle_cr_click, "cr:join", 330); assert 330 in g.players
     g.phase, g.cr, g.window_open = "betting", "bet", True
@@ -1469,6 +1471,7 @@ def test_slots_gamblin_pick_flow_colours_and_quick_select(monkeypatch, fresh):
 
 
 def test_slots_gamblin_bet_flow_locking_and_limits(monkeypatch, fresh):
+    monkeypatch.setattr(bot, "GAMBLIN_MAX_BET", 100)          # written around a 100 cap
     g, ch = betting_table(monkeypatch, players=(401, 402))
     gclick(401, "gmb:open", ephemeral=False); p = g.players[401]
     for cid in ("gmb:r:0:0", "gmb:r:1:1", "gmb:r:2:5"): gclick(401, cid)
@@ -1597,18 +1600,16 @@ def test_addredeem_accepts_the_bracketed_expiry_shown_in_help(fresh):
 
 
 def test_bet_buttons_are_fixed_steps_not_percentages(monkeypatch):
-    assert bot.GAMBLIN_BET_STEPS == (5, 10, 20, 30, 40, 50, 70, 100)
-    labels = lambda avail, cap: [(l, a) for l, a, _ in bot._g_bet_options(avail, cap)]
-    assert labels(5_000, 100) == [(str(a), a) for a in bot.GAMBLIN_BET_STEPS]
-    assert labels(37, 37) == [("5", 5), ("10", 10), ("20", 20), ("30", 30), ("All-in · 37", 37)]
-    assert labels(6, 6) == [("5", 5), ("All-in · 6", 6)] and labels(4, 4) == []
-    monkeypatch.setattr(bot, "GAMBLIN_MAX_BET", 150)
-    assert labels(500, 150)[-1] == ("Max bet · 150", 150)
-    assert not any("%" in l for l, _ in labels(5_000, 100))
-    monkeypatch.setattr(bot, "GAMBLIN_MAX_BET", 100); bot.POINTS.balance[5] = 1_000
+    assert bot._g_bet_steps(100) == [5, 10, 25, 30, 40, 50, 75, 100]
+    assert bot._g_bet_steps(1000) == [50, 100, 250, 300, 400, 500, 750, 1000]
+    labels = lambda avail, cap, top: [(l, a) for l, a, _ in bot._g_bet_options(avail, cap, top)]
+    assert labels(5_000, 1000, 1000) == [(str(a), a) for a in bot._g_bet_steps(1000)]
+    assert labels(60, 60, 100) == [("5", 5), ("10", 10), ("25", 25), ("30", 30), ("40", 40), ("50", 50), ("60", 60)]
+    assert labels(4, 4, 100) == []
+    monkeypatch.setattr(bot, "GAMBLIN_MAX_BET", 1000); bot.POINTS.balance[5] = 2_000
     p = bot.GPlayer(uid=5); p.draft = [0, 1, 2]; layout = bot._g_stake_layout(p)
     ids = [c.custom_id for row in layout.children if isinstance(row, discord.ui.ActionRow) for c in row.children]
-    assert [i for i in ids if i.startswith("gmb:conf:")] == [f"gmb:conf:{a}" for a in bot.GAMBLIN_BET_STEPS] and "gmb:cust" in ids
+    assert [i for i in ids if i.startswith("gmb:conf:")] == [f"gmb:conf:{a}" for a in bot._g_bet_steps(1000)] and "gmb:cust" in ids
     assert all(len(row.children) <= 5 for row in layout.children if isinstance(row, discord.ui.ActionRow))
 
 
@@ -4170,3 +4171,110 @@ def test_lobby_potion_button_quick_buy_inventory_and_closed_after_start(fresh, m
         assert "started" in late.response.send_message.call_args.args[0]
 
     run(go())
+
+
+def test_solo_limit_hold_settle_and_refund(fresh, monkeypatch):
+    monkeypatch.setattr(bot, "SOLO_DAILY_LIMIT", 2)
+    bot.POINTS.balance[1] = 1000
+    assert bot.solo_start(1, 100) is None and bot.POINTS.points(1) == 900
+    assert bot.solo_start(1, 100)                                       # one round at a time
+    assert "+100" in bot.solo_settle(1, "Roulette", 100, 200) and bot.POINTS.points(1) == 1100
+    assert bot.solo_start(1, 100) is None
+    bot.solo_refund_all()
+    assert bot.POINTS.points(1) == 1100 and not bot.SOLO_HELD
+    assert "That's all" in bot.solo_start(1, 100)
+    assert bot._clean_buff(bot.buff_rec(1))["sn"] == 2
+
+
+def test_every_solo_game_plays_one_round_and_fits_a_phone(fresh, monkeypatch):
+    monkeypatch.setattr(bot, "GAMBLIN", None)
+    monkeypatch.setattr(bot.asyncio, "sleep", AsyncMock())
+    bot.SOLO_HELD.clear(); bot.SOLO_TABLES.clear()
+    bot.POINTS.balance[1] = 100_000
+
+    def narrow(v):
+        rows = [c.row for c in v.children]
+        assert len(v.children) <= 25 and all(rows.count(r) <= 3 for r in rows)
+
+    async def press(v, label):
+        i = interaction(1)
+        i.response.is_done.return_value = False
+        i.edit_original_response = AsyncMock()
+        narrow(v)
+        await next(c for c in v.children if getattr(c, "label", "").startswith(label)).callback(i)
+
+    async def go():
+        for key, first in (("slots", None), ("duck", "Quackers"), ("roulette", "🔴"), ("dice", "Lucky 7"),
+                           ("hilo", None), ("crash", "Auto x2"), ("bj", "Deal")):
+            v = bot.SoloView(1)
+            await press(v, bot.GAMBLIN_GAMES[key][1])
+            await press(v, "100")
+            if key == "slots":
+                v.picks = [0, 0, 0]
+                v._slot_controls()
+                await press(v, "Spin")
+            elif key == "hilo":
+                await press(v, v.children[0].label)
+            else:
+                await press(v, first)
+            if key == "bj" and v.player is not None:
+                await press(v, "Stand")
+            assert not bot.SOLO_HELD, key
+        assert bot.solo_left(1) == bot.SOLO_DAILY_LIMIT - 7
+
+    run(go())
+
+
+def test_potions_only_work_on_the_first_100_of_a_big_bet(fresh):
+    bot.buff_rec(1).update(on="net")
+    assert bot.potion_on_settle(1, 1000, 0)[0] == 40
+    bot.buff_rec(1).update(on="tonic")
+    assert bot.potion_on_settle(1, 1000, 2000)[0] == 30
+
+
+# ---- v8.3 ------------------------------------------------------------------------------------
+def test_solo_has_its_own_max_and_four_seats(fresh):
+    bot.SOLO_SEATS.clear(); bot.SOLO_HELD.clear()
+    bot.POINTS.balance[1] = 5000
+    assert "Maximum solo" in bot.solo_stake_error(1, 101) and bot.solo_stake_error(1, 100) is None
+    assert all(bot.solo_seat(u) is None for u in (1, 2, 3, 4))
+    assert bot.solo_seat(5) and bot.solo_seat(1) is None
+    bot.SOLO_SEATS[2] = 0                                              # idle: the seat frees up
+    assert bot.solo_seat(5) is None
+
+
+def test_loss_limit_and_max_win(fresh, monkeypatch):
+    monkeypatch.setattr(bot, "DAILY_LOSS_LIMIT", 150)
+    monkeypatch.setattr(bot, "MAX_WIN_CAP", 500)
+    bot.SOLO_SEATS.clear(); bot.SOLO_HELD.clear()
+    bot.POINTS.balance[1] = 5000
+    assert bot.solo_start(1, 100) is None
+    bot.solo_settle(1, "Roulette", 100, 0)
+    assert bot.lost_today(1) == 100 and "loss limit" in bot.solo_start(1, 100)
+    assert bot.solo_start(1, 50) is None
+    bot.solo_settle(1, "Roulette", 50, 5000)
+    assert bot.POINTS.points(1) == 4900 + 500 and bot.lost_today(1) == 0
+    assert bot._clean_buff(bot.buff_rec(1))["lnet"] == 400
+
+
+def test_new_potions(fresh):
+    bot.buff_rec(1).update(on="diamond")
+    assert bot.potion_on_settle(1, 100, 200)[0] == 60 and bot.buff_active(1) == ""
+    bot.buff_rec(1).update(on="honey", until=int(bot.time.time()) + 100)
+    assert bot.potion_on_settle(1, 100, 0)[0] == 5 and bot.buff_active(1) == "honey"
+
+
+def test_auto_daily_bought_off_then_runs_tickets_and_every_spin(fresh, monkeypatch):
+    monkeypatch.setattr(bot, "GAMBLIN", None)
+    bot.POINTS.balance[1] = 3100
+    assert "/inventory" in bot.auto_daily_buy(1) and bot.POINTS.points(1) == 100
+    assert not bot.auto_daily_on(1) and bot._auto_daily_run(1) is None
+    assert "already own" in bot.auto_daily_buy(1)
+    assert bot.auto_daily_toggle(1)
+    text = bot._auto_daily_run(1)
+    day = bot._day_info()[0]
+    assert "Auto Daily" in text and bot.POINTS.ticket_count(1, day) == 5
+    assert bot._packs_left(1, day) == 0 and bot._next_spin_kind(bot.POINTS.used(1, day)[0], bot._bonus_banked(1, day)) is None
+    bot._auto_daily_run(1)                                             # a second run buys nothing more
+    assert bot.POINTS.ticket_count(1, day) == 5
+    assert bot._clean_buff(bot.buff_rec(1))["adon"] == 1
